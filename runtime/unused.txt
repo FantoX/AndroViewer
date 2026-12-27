@@ -1,0 +1,24 @@
+# Parts of Wine that UltraViewer and .NET 4 do not use. build.sh leaves them out of the app.
+
+# 3D graphics, sound, video and game controllers
+d3dx9_* d3dx10* d3dx11* d3dcompiler_* d3d8* d3d9* d3d10* d3d11* d3d12* d3dim* d3drm* d3dxof* ddraw* ddrawex* dxgi* dxva2* dxcore* wined3d*
+opengl32* glu32* vulkan-1* winevulkan* xactengine* xaudio* xapofx* x3daudio* xinput* xinputuap* winexinput* dinput* dsound* dmusic* dmime*
+dmsynth* dmband* dmcompos* dmloader* dmscript* dmstyle* dswave* dplay* dpnet* dpvoice* dpnhupnp* dpnaddr* dpnlobby* dpnhpast* dpnsvr*
+dpwsockx* dpmodemx* dx8vb* dxdiag* dxdiagn* dx7vb* quartz* qcap* qasf* qedit* qdvd* amstream* devenum* evr* mf.dll mf3216* mfasfsrcsnk*
+mferror* mfh264enc* mfmediaengine* mfmp4srcsnk* mfplat* mfplay* mfreadwrite* mfsrcsnk* msauddecmft* msmpeg2vdec* resampledmo* colorcnv*
+mp3dmod* mciqtz32* mciavi32* mcicda* mciseq* mciwave* msvfw32x* msdmo* wmphoto* wmp.dll wmplayer* wmpnssui* wmvcore* wmvdecod* wmasf*
+wmadmod* winegstreamer* winedmo* wmilibx* hrtfapo* opencl* dplaysvr* d2d1.dll joy.cpl msvproc.dll ir50_32.dll
+
+# Devices a phone does not have
+winebus* wineusb* winebth* winehid* hidparsex* ctapi32* wineps* capi2032* sane* twain* gphoto* winscard* usbd.sys* winusb* xpsprint*
+prnfldr* localspl* odbc32x* unicows*
+
+# Store apps, speech and accessories
+sapi* msttsengine* spwizimgx* windows.gaming* windows.media* windows.devices* windows.globalization* windows.applicationmodel*
+windows.networking* windows.perception* windows.storage* windows.system* windows.ui* windows.web* windows.security* wintypes* twinapi*
+coremessaging* winemine* wordpad* winecfg* winefile* winedbg* taskmgr* winver* uninstaller* oleview* winhlp32* winhelp*
+
+# 16-bit programs, and libraries of compilers that .NET 4 and UltraViewer do not use
+wineboot16* wine.exe16 *.exe16 *.dll16 *.drv16 *.mod16 *.vxd *16 view.exe* start.exe16 vcomp* msvcp60* msvcp70* msvcp71* msvcp80* msvcp90*
+msvcp110* msvcp120* msvcp140* msvcr70* msvcr71* msvcr80* msvcr90* msvcr110* msvcr120* msvcr120_app* msvcrtd* concrt140* vcruntime* crtdll*
+msvcirt* w32skrnl.dll wow32.dll winevdm.exe

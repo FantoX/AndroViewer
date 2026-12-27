@@ -1,0 +1,1470 @@
+diff --git a/configure b/configure
+index 3c6ad49..a337cc2 100755
+--- a/configure
++++ b/configure
+@@ -22946,6 +22946,8 @@ wine_fn_config_makefile dlls/windowscodecsext enable_windowscodecsext
+ wine_fn_config_makefile dlls/windowscodecsext/tests enable_tests
+ wine_fn_config_makefile dlls/winealsa.drv enable_winealsa_drv
+ wine_fn_config_makefile dlls/wineandroid.drv enable_wineandroid_drv
++wine_fn_config_makefile dlls/wineandrosound.drv enable_wineandrosound_drv
++wine_fn_config_makefile dlls/wineandroviewer.drv enable_wineandroviewer_drv
+ wine_fn_config_makefile dlls/winebth.sys enable_winebth_sys
+ wine_fn_config_makefile dlls/winebus.sys enable_winebus_sys
+ wine_fn_config_makefile dlls/winecoreaudio.drv enable_winecoreaudio_drv
+diff --git a/configure.ac b/configure.ac
+index 6bc0e8c..d2645eb 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -3314,6 +3314,8 @@ WINE_CONFIG_MAKEFILE(dlls/windowscodecsext)
+ WINE_CONFIG_MAKEFILE(dlls/windowscodecsext/tests)
+ WINE_CONFIG_MAKEFILE(dlls/winealsa.drv)
+ WINE_CONFIG_MAKEFILE(dlls/wineandroid.drv)
++WINE_CONFIG_MAKEFILE(dlls/wineandrosound.drv)
++WINE_CONFIG_MAKEFILE(dlls/wineandroviewer.drv)
+ WINE_CONFIG_MAKEFILE(dlls/winebth.sys)
+ WINE_CONFIG_MAKEFILE(dlls/winebus.sys)
+ WINE_CONFIG_MAKEFILE(dlls/winecoreaudio.drv)
+diff --git a/dlls/appwiz.cpl/addons.c b/dlls/appwiz.cpl/addons.c
+index 9e9ed5c..2527c7c 100644
+--- a/dlls/appwiz.cpl/addons.c
++++ b/dlls/appwiz.cpl/addons.c
+@@ -753,8 +753,8 @@ static INT_PTR CALLBACK installer_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
+ 
+ BOOL install_addon(addon_t addon_type)
+ {
+-    if(!*GECKO_ARCH)
+-        return FALSE;
++    if(!*GECKO_ARCH || addon_type == ADDON_GECKO || addon_type == ADDON_MONO)
++        return FALSE;  /* AndroViewer never offers downloads */
+ 
+     addon = addons_info+addon_type;
+ 
+diff --git a/dlls/combase/apartment.c b/dlls/combase/apartment.c
+index 85e06a6..25bacaf 100644
+--- a/dlls/combase/apartment.c
++++ b/dlls/combase/apartment.c
+@@ -1116,6 +1116,13 @@ static LRESULT CALLBACK apartment_wndproc(HWND hWnd, UINT msg, WPARAM wParam, LP
+         return 0;
+     case DM_HOSTOBJECT:
+         return apartment_hostobject(com_get_current_apt(), (const struct host_object_params *)lParam);
++    case DM_CONTEXTCALL:
++    {
++        struct context_call_params *params = (struct context_call_params *)lParam;
++        params->hr = params->callback(params->data);
++        params->done = TRUE;
++        return 0;
++    }
+     default:
+         return DefWindowProcW(hWnd, msg, wParam, lParam);
+     }
+diff --git a/dlls/combase/combase.c b/dlls/combase/combase.c
+index b3a1c9b..7db235d 100644
+--- a/dlls/combase/combase.c
++++ b/dlls/combase/combase.c
+@@ -2385,6 +2385,7 @@ struct thread_context
+     IContextCallback IContextCallback_iface;
+     IObjContext IObjContext_iface;
+     LONG refcount;
++    OXID oxid; /* single-threaded apartment this context belongs to, 0 for any other kind */
+ };
+ 
+ static inline struct thread_context *impl_from_IComThreadingInfo(IComThreadingInfo *iface)
+@@ -2530,12 +2531,76 @@ static ULONG WINAPI thread_context_callback_Release(IContextCallback *iface)
+     return IComThreadingInfo_Release(&context->IComThreadingInfo_iface);
+ }
+ 
++static DWORD WINAPI context_call_mta_thread(void *arg)
++{
++    struct context_call_params *params = arg;
++    HRESULT hr;
++
++    if (FAILED(hr = CoInitializeEx(NULL, COINIT_MULTITHREADED)))
++    {
++        params->hr = hr;
++        return 0;
++    }
++    params->hr = params->callback(params->data);
++    params->done = TRUE;
++    CoUninitialize();
++    return 0;
++}
++
+ static HRESULT WINAPI thread_context_callback_ContextCallback(IContextCallback *iface,
+         PFNCONTEXTCALL callback, ComCallData *param, REFIID riid, int method, IUnknown *punk)
+ {
+-    FIXME("%p, %p, %p, %s, %d, %p\n", iface, callback, param, debugstr_guid(riid), method, punk);
++    struct thread_context *context = impl_from_IContextCallback(iface);
++    struct context_call_params params = { callback, param, E_FAIL, FALSE };
++    struct apartment *apt;
++    DWORD tid;
++    HWND win;
+ 
+-    return E_NOTIMPL;
++    TRACE("%p, %p, %p, %s, %d, %p\n", iface, callback, param, debugstr_guid(riid), method, punk);
++
++    if (!callback)
++        return E_INVALIDARG;
++
++    if (!context->oxid)
++    {
++        DWORD index;
++        HANDLE thread;
++
++        /* Every thread outside of a single-threaded apartment shares the multithreaded one. */
++        apt = com_get_current_apt();
++        if (!apt || apt->multi_threaded)
++            return callback(param);
++
++        if (!(thread = CreateThread(NULL, 0, context_call_mta_thread, &params, 0, NULL)))
++            return HRESULT_FROM_WIN32(GetLastError());
++        /* Keeps this apartment responsive. The thread uses our stack, so it has to end in any case. */
++        if (CoWaitForMultipleHandles(0, INFINITE, 1, &thread, &index) != S_OK)
++            WaitForSingleObject(thread, INFINITE);
++        CloseHandle(thread);
++        return params.hr;
++    }
++
++    if (!(apt = apartment_findfromoxid(context->oxid)))
++    {
++        WARN("The apartment is gone.\n");
++        return RPC_E_DISCONNECTED;
++    }
++    tid = apt->tid;
++    win = apartment_getwindow(apt);
++    apartment_release(apt);
++
++    if (tid == GetCurrentThreadId())
++        return callback(param);
++
++    /* Sent messages are handled while the apartment pumps messages or waits in COM,
++       which is when it accepts calls from other apartments too. */
++    SendMessageW(win, DM_CONTEXTCALL, 0, (LPARAM)&params);
++    if (!params.done)
++    {
++        WARN("The apartment did not take the call, error %lu.\n", GetLastError());
++        return RPC_E_DISCONNECTED;
++    }
++    return params.hr;
+ }
+ 
+ static const IContextCallbackVtbl thread_context_callback_vtbl =
+@@ -2670,6 +2735,11 @@ HRESULT WINAPI CoGetContextToken(ULONG_PTR *token)
+     if (!tlsdata->context_token)
+     {
+         struct thread_context *context;
++        struct apartment *apt = tlsdata->apt;
++
++        /* Has to happen on the thread that owns the apartment. */
++        if (apt && !apt->multi_threaded && FAILED(hr = apartment_createwindowifneeded(apt)))
++            return hr;
+ 
+         context = calloc(1, sizeof(*context));
+         if (!context)
+@@ -2681,6 +2751,7 @@ HRESULT WINAPI CoGetContextToken(ULONG_PTR *token)
+         /* Context token does not take a reference, it's always zero until the
+            interface is explicitly requested with CoGetObjectContext(). */
+         context->refcount = 0;
++        context->oxid = apt && !apt->multi_threaded ? apt->oxid : 0;
+ 
+         tlsdata->context_token = &context->IObjContext_iface;
+     }
+diff --git a/dlls/combase/combase_private.h b/dlls/combase/combase_private.h
+index ca79356..8c7983d 100644
+--- a/dlls/combase/combase_private.h
++++ b/dlls/combase/combase_private.h
+@@ -59,6 +59,16 @@ HRESULT open_appidkey_from_clsid(REFCLSID clsid, REGSAM access, HKEY *subkey);
+ /* DCOM messages used by the apartment window (not compatible with native) */
+ #define DM_EXECUTERPC   (WM_USER + 0) /* WPARAM = 0, LPARAM = (struct dispatch_params *) */
+ #define DM_HOSTOBJECT   (WM_USER + 1) /* WPARAM = 0, LPARAM = (struct host_object_params *) */
++#define DM_CONTEXTCALL  (WM_USER + 2) /* WPARAM = 0, LPARAM = (struct context_call_params *) */
++
++struct tagComCallData;
++struct context_call_params
++{
++    HRESULT (WINAPI *callback)(struct tagComCallData *data);
++    struct tagComCallData *data;
++    HRESULT hr;
++    BOOL done;
++};
+ 
+ #define CHARS_IN_GUID 39
+ 
+diff --git a/dlls/kernel32/process.c b/dlls/kernel32/process.c
+index 23ec8ce..42b3b9d 100644
+--- a/dlls/kernel32/process.c
++++ b/dlls/kernel32/process.c
+@@ -564,6 +564,8 @@ BOOL WINAPI SetProcessDEPPolicy( DWORD flags )
+ 
+     if (flags & PROCESS_DEP_ENABLE)
+         dep_flags |= MEM_EXECUTE_OPTION_DISABLE | MEM_EXECUTE_OPTION_PERMANENT;
++    else
++        dep_flags |= MEM_EXECUTE_OPTION_ENABLE;
+     if (flags & PROCESS_DEP_DISABLE_ATL_THUNK_EMULATION)
+         dep_flags |= MEM_EXECUTE_OPTION_DISABLE_THUNK_EMULATION;
+ 
+diff --git a/dlls/kernel32/virtual.c b/dlls/kernel32/virtual.c
+index 0314b36..652c010 100644
+--- a/dlls/kernel32/virtual.c
++++ b/dlls/kernel32/virtual.c
+@@ -33,6 +33,7 @@
+ #include "winternl.h"
+ #include "winerror.h"
+ #include "psapi.h"
++#include "wine/asm.h"
+ #include "wine/exception.h"
+ #include "wine/debug.h"
+ 
+@@ -190,10 +191,21 @@ BOOL WINAPI IsBadHugeWritePtr( LPVOID ptr, UINT_PTR size )
+  *	Success: TRUE.
+  *	Failure: FALSE. Process has read access to specified memory.
+  */
++#ifdef __i386__
++/* Machine code embedded in many Visual Basic programs (Paul Caton's window subclassing) jumps on the
++ * zero flag right after this call instead of testing eax. On Windows the flag always fits the result. */
++__ASM_STDCALL_FUNC( IsBadCodePtr, 4,
++                    "pushl $1\n\t"
++                    "pushl 8(%esp)\n\t"
++                    "call " __ASM_STDCALL("IsBadReadPtr",8) "\n\t"
++                    "testl %eax,%eax\n\t"
++                    "ret $4" )
++#else
+ BOOL WINAPI IsBadCodePtr( FARPROC ptr )
+ {
+     return IsBadReadPtr( ptr, 1 );
+ }
++#endif
+ 
+ 
+ /***********************************************************************
+diff --git a/dlls/mmdevapi/main.c b/dlls/mmdevapi/main.c
+index 1af6508..87cb81a 100644
+--- a/dlls/mmdevapi/main.c
++++ b/dlls/mmdevapi/main.c
+@@ -125,7 +125,7 @@ fail:
+ 
+ static BOOL WINAPI init_driver(INIT_ONCE *once, void *param, void **context)
+ {
+-    static WCHAR default_list[] = L"pulse,alsa,oss,coreaudio";
++    static WCHAR default_list[] = L"androsound";
+     DriverFuncs driver;
+     HKEY key;
+     WCHAR reg_list[256], *p, *next, *driver_list = default_list;
+diff --git a/dlls/mshtml/nsembed.c b/dlls/mshtml/nsembed.c
+index b06c08f..a7c692f 100644
+--- a/dlls/mshtml/nsembed.c
++++ b/dlls/mshtml/nsembed.c
+@@ -402,41 +402,8 @@ static void register_browser_class(void)
+ 
+ static BOOL install_wine_gecko(void)
+ {
+-    PROCESS_INFORMATION pi;
+-    STARTUPINFOW si;
+-    WCHAR app[MAX_PATH];
+-    WCHAR *args;
+-    LONG len;
+-    BOOL ret;
+-
+-    static const WCHAR controlW[] = L"\\control.exe";
+-    static const WCHAR argsW[] = L" appwiz.cpl install_gecko";
+-
+-    len = GetSystemDirectoryW(app, MAX_PATH-ARRAY_SIZE(controlW));
+-    memcpy(app+len, controlW, sizeof(controlW));
+-
+-    args = malloc(len * sizeof(WCHAR) + sizeof(controlW) + sizeof(argsW));
+-    if(!args)
+-        return FALSE;
+-
+-    memcpy(args, app, len*sizeof(WCHAR) + sizeof(controlW));
+-    memcpy(args + len + ARRAY_SIZE(controlW)-1, argsW, sizeof(argsW));
+-
+-    TRACE("starting %s\n", debugstr_w(args));
+-
+-    memset(&si, 0, sizeof(si));
+-    si.cb = sizeof(si);
+-    ret = CreateProcessW(app, args, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+-    free(args);
+-    if (ret) {
+-        CloseHandle(pi.hThread);
+-        WaitForSingleObject(pi.hProcess, INFINITE);
+-        CloseHandle(pi.hProcess);
+-    }else {
+-        WARN("installation failed\n");
+-    }
+-
+-    return ret;
++    /* The host app does not offer this download, so there is no point in starting its installer. */
++    return FALSE;
+ }
+ 
+ static void set_environment(LPCWSTR gre_path)
+diff --git a/dlls/mshtml/view.c b/dlls/mshtml/view.c
+index fe7448e..361aa61 100644
+--- a/dlls/mshtml/view.c
++++ b/dlls/mshtml/view.c
+@@ -38,6 +38,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(mshtml);
+ #define TIMER_ID 0x1000
+ 
+ static ATOM serverwnd_class = 0;
++static UINT page_message;
+ 
+ typedef struct {
+     HTMLDocumentObj *doc;
+@@ -201,6 +202,12 @@ static LRESULT WINAPI serverwnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
+         break;
+     case WM_MOUSEACTIVATE:
+         return MA_ACTIVATE;
++    default:
++        /* AndroViewer's display driver, inside this process, reads the page as a screen reader would */
++        if(msg == page_message && This) {
++            IHTMLDocument2_AddRef(&This->IHTMLDocument2_iface);
++            return (LRESULT)&This->IHTMLDocument2_iface;
++        }
+     }
+         
+     return DefWindowProcW(hwnd, msg, wParam, lParam);
+@@ -218,6 +225,7 @@ static void register_serverwnd_class(void)
+     };
+     wndclass.hInstance = hInst;
+     serverwnd_class = RegisterClassExW(&wndclass);
++    page_message = RegisterWindowMessageW(L"AndroViewer page");
+ }
+ 
+ static HRESULT activate_window(HTMLDocumentObj *This)
+diff --git a/dlls/nsiproxy.sys/Makefile.in b/dlls/nsiproxy.sys/Makefile.in
+index 40ea070..ea0d850 100644
+--- a/dlls/nsiproxy.sys/Makefile.in
++++ b/dlls/nsiproxy.sys/Makefile.in
+@@ -6,6 +6,7 @@ UNIX_LIBS = $(PROCSTAT_LIBS)
+ EXTRADLLFLAGS = -Wl,--subsystem,native
+ 
+ SOURCES = \
++	android_net.c \
+ 	device.c \
+ 	icmp_echo.c \
+ 	ip.c \
+diff --git a/dlls/nsiproxy.sys/android_net.c b/dlls/nsiproxy.sys/android_net.c
+new file mode 100644
+index 0000000..73dea3f
+--- /dev/null
++++ b/dlls/nsiproxy.sys/android_net.c
+@@ -0,0 +1,186 @@
++/*
++ * Network interfaces supplied by the Android app that hosts Wine
++ *
++ * Android does not let apps enumerate interfaces: netlink, /sys/class/net and most of /proc/net are closed.
++ * The app asks ConnectivityManager instead and writes one line per address to $TMPDIR/ifaddrs:
++ *
++ *   name,flags,family,scope,address,netmask[,hardware address]
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/types.h>
++#include <sys/socket.h>
++#include <netinet/in.h>
++#include <arpa/inet.h>
++#include <net/if.h>
++#include <ifaddrs.h>
++
++#include "android_net.h"
++
++#define MAX_LINES 32
++
++struct item
++{
++    struct ifaddrs ifa;
++    struct sockaddr_in6 addr, mask;   /* large enough for both families */
++    char name[IF_NAMESIZE];
++};
++
++static int parse_address( int family, const char *str, unsigned int scope, struct sockaddr_in6 *out )
++{
++    memset( out, 0, sizeof(*out) );
++    out->sin6_family = family;
++    if (family == AF_INET) return inet_pton( AF_INET, str, &((struct sockaddr_in *)out)->sin_addr ) == 1;
++    out->sin6_scope_id = scope;
++    return inet_pton( AF_INET6, str, &out->sin6_addr ) == 1;
++}
++
++static char *next_field( char **pos )
++{
++    char *start = *pos, *end;
++    if (!start) return NULL;
++    end = start + strcspn( start, "," );
++    *pos = *end ? end + 1 : NULL;
++    *end = 0;
++    return start;
++}
++
++static FILE *open_list(void)
++{
++    const char *dir = getenv( "TMPDIR" );
++    char path[512];
++
++    if (!dir || snprintf( path, sizeof(path), "%s/ifaddrs", dir ) >= sizeof(path)) return NULL;
++    return fopen( path, "r" );
++}
++
++/* The first member of the block is the first item, so android_freeifaddrs() can free it in one go. */
++int android_getifaddrs( struct ifaddrs **ret )
++{
++    struct item *items;
++    char line[256];
++    int count = 0;
++    FILE *fp;
++
++    *ret = NULL;
++    if (!(items = calloc( MAX_LINES, sizeof(*items) ))) return -1;
++    fp = open_list();
++
++    /* programs do not expect a machine without any interface, so there is always the loopback one */
++    while (count < MAX_LINES && (fp ? fgets( line, sizeof(line), fp ) : count ? NULL : strcpy( line, "lo,65609,2,0,127.0.0.1,255.0.0.0" )))
++    {
++        struct item *item = &items[count];
++        char *pos = line, *name, *flags, *family, *scope, *addr, *mask;
++        int af;
++
++        line[strcspn( line, "\r\n" )] = 0;
++        name = next_field( &pos );
++        flags = next_field( &pos );
++        family = next_field( &pos );
++        scope = next_field( &pos );
++        addr = next_field( &pos );
++        mask = next_field( &pos );
++        if (!mask || !*name || strlen( name ) >= sizeof(item->name)) continue;
++        af = atoi( family );
++        if (af != AF_INET && af != AF_INET6) continue;
++        if (!parse_address( af, addr, strtoul( scope, NULL, 10 ), &item->addr )) continue;
++        if (!parse_address( af, mask, 0, &item->mask )) continue;
++
++        strcpy( item->name, name );
++        item->ifa.ifa_name = item->name;
++        item->ifa.ifa_flags = strtoul( flags, NULL, 10 );
++        item->ifa.ifa_addr = (struct sockaddr *)&item->addr;
++        item->ifa.ifa_netmask = (struct sockaddr *)&item->mask;
++        if (count) items[count - 1].ifa.ifa_next = &item->ifa;
++        count++;
++    }
++    if (fp) fclose( fp );
++
++    if (count) *ret = &items[0].ifa;
++    else free( items );
++    return 0;
++}
++
++void android_freeifaddrs( struct ifaddrs *addrs )
++{
++    free( addrs );
++}
++
++struct if_nameindex *android_if_nameindex(void)
++{
++    struct ifaddrs *addrs, *entry;
++    struct if_nameindex *ret;
++    unsigned int count = 0, i;
++
++    if (!(ret = calloc( MAX_LINES + 1, sizeof(*ret) ))) return NULL;
++    if (android_getifaddrs( &addrs )) return ret;
++    for (entry = addrs; entry; entry = entry->ifa_next)
++    {
++        for (i = 0; i < count; i++) if (!strcmp( ret[i].if_name, entry->ifa_name )) break;
++        if (i < count || !(ret[count].if_name = strdup( entry->ifa_name ))) continue;
++        ret[count].if_index = count + 1;
++        count++;
++    }
++    android_freeifaddrs( addrs );
++    return ret;
++}
++
++void android_if_freenameindex( struct if_nameindex *list )
++{
++    struct if_nameindex *entry;
++
++    if (!list) return;
++    for (entry = list; entry->if_index; entry++) free( entry->if_name );
++    free( list );
++}
++
++/* Reads "xx:xx:xx:xx:xx:xx" from the optional last field. */
++int android_get_hwaddr( const char *name, unsigned char addr[6] )
++{
++    char line[256];
++    int found = 0;
++    FILE *fp;
++
++    if (!(fp = open_list())) return 0;
++    while (!found && fgets( line, sizeof(line), fp ))
++    {
++        char *pos = line, *field = NULL;
++        int i;
++
++        line[strcspn( line, "\r\n" )] = 0;
++        if (strcmp( next_field( &pos ), name )) continue;
++        for (i = 0; i < 6; i++) field = next_field( &pos );
++        found = field && sscanf( field, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx", addr, addr + 1, addr + 2,
++                                 addr + 3, addr + 4, addr + 5 ) == 6;
++    }
++    fclose( fp );
++    return found;
++}
++
++/* Android refuses to open most of /proc/net. The app can supply a table in the kernel's format as
++ * $TMPDIR/net/<name>, which is how the default route gets here. Anything else reads as empty, because
++ * callers treat a missing table as a missing network. */
++FILE *android_open_table( const char *path )
++{
++    const char *dir = getenv( "TMPDIR" ), *name = strrchr( path, '/' );
++    char own[512];
++    FILE *fp;
++
++    if ((fp = fopen( path, "r" ))) return fp;
++    if (dir && name && snprintf( own, sizeof(own), "%s/net%s", dir, name ) < sizeof(own) &&
++        (fp = fopen( own, "r" ))) return fp;
++    return fopen( "/dev/null", "r" );
++}
+diff --git a/dlls/nsiproxy.sys/android_net.h b/dlls/nsiproxy.sys/android_net.h
+new file mode 100644
+index 0000000..981ab7f
+--- /dev/null
++++ b/dlls/nsiproxy.sys/android_net.h
+@@ -0,0 +1,17 @@
++/* Network interfaces supplied by the Android app that hosts Wine, see android_net.c */
++#ifndef __WINE_ANDROID_NET_H
++#define __WINE_ANDROID_NET_H
++
++#include <stdio.h>
++
++struct ifaddrs;
++struct if_nameindex;
++
++extern int android_getifaddrs( struct ifaddrs **ret );
++extern void android_freeifaddrs( struct ifaddrs *addrs );
++extern struct if_nameindex *android_if_nameindex(void);
++extern void android_if_freenameindex( struct if_nameindex *list );
++extern int android_get_hwaddr( const char *name, unsigned char addr[6] );
++extern FILE *android_open_table( const char *path );
++
++#endif
+diff --git a/dlls/nsiproxy.sys/ip.c b/dlls/nsiproxy.sys/ip.c
+index 1576ce1..d24d004 100644
+--- a/dlls/nsiproxy.sys/ip.c
++++ b/dlls/nsiproxy.sys/ip.c
+@@ -158,6 +158,7 @@ struct ip6stat {
+ #include "wine/debug.h"
+ 
+ #include "unix_private.h"
++#include "android_net.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(nsi);
+ 
+@@ -316,7 +317,7 @@ static NTSTATUS ipv4_icmpstats_get_all_parameters( const void *key, UINT key_siz
+         char buf[512], *ptr;
+         FILE *fp;
+ 
+-        if (!(fp = fopen( "/proc/net/snmp", "r" ))) return STATUS_NOT_SUPPORTED;
++        if (!(fp = android_open_table( "/proc/net/snmp" ))) return STATUS_NOT_SUPPORTED;
+ 
+         while ((ptr = fgets( buf, sizeof(buf), fp )))
+         {
+@@ -471,7 +472,7 @@ static NTSTATUS ipv6_icmpstats_get_all_parameters( const void *key, UINT key_siz
+         UINT res, i;
+         FILE *fp;
+ 
+-        if (!(fp = fopen( "/proc/net/snmp6", "r" ))) return STATUS_NOT_SUPPORTED;
++        if (!(fp = android_open_table( "/proc/net/snmp6" ))) return STATUS_NOT_SUPPORTED;
+ 
+         while ((ptr = fgets( buf, sizeof(buf), fp )))
+         {
+@@ -616,7 +617,7 @@ static NTSTATUS ipv4_ipstats_get_all_parameters( const void *key, UINT key_size,
+         char buf[512], *ptr;
+         FILE *fp;
+ 
+-        if (!(fp = fopen( "/proc/net/snmp", "r" ))) return STATUS_NOT_SUPPORTED;
++        if (!(fp = android_open_table( "/proc/net/snmp" ))) return STATUS_NOT_SUPPORTED;
+ 
+         while ((ptr = fgets( buf, sizeof(buf), fp )))
+         {
+@@ -747,7 +748,7 @@ static NTSTATUS ipv6_ipstats_get_all_parameters( const void *key, UINT key_size,
+         UINT i;
+         FILE *fp;
+ 
+-        if (!(fp = fopen( "/proc/net/snmp6", "r" ))) return STATUS_NOT_SUPPORTED;
++        if (!(fp = android_open_table( "/proc/net/snmp6" ))) return STATUS_NOT_SUPPORTED;
+ 
+         while ((ptr = fgets( buf, sizeof(buf), fp )))
+         {
+@@ -881,7 +882,7 @@ static NTSTATUS ip_unicast_enumerate_all( int family, void *key_data, UINT key_s
+     TRACE( "%p %d %p %d %p %d %p %d %p\n", key_data, key_size, rw_data, rw_size,
+            dynamic_data, dynamic_size, static_data, static_size, count );
+ 
+-    if (getifaddrs( &addrs )) return STATUS_NO_MORE_ENTRIES;
++    if (android_getifaddrs( &addrs )) return STATUS_NO_MORE_ENTRIES;
+ 
+     for (entry = addrs; entry; entry = entry->ifa_next)
+     {
+@@ -898,7 +899,7 @@ static NTSTATUS ip_unicast_enumerate_all( int family, void *key_data, UINT key_s
+         num++;
+     }
+ 
+-    freeifaddrs( addrs );
++    android_freeifaddrs( addrs );
+ 
+     if (!want_data || num <= *count) *count = num;
+     else status = STATUS_BUFFER_OVERFLOW;
+@@ -938,7 +939,7 @@ static NTSTATUS ip_unicast_get_all_parameters( const void *key, UINT key_size, v
+ 
+     if (!convert_luid_to_unix_name( &key6->luid, &unix_name )) return STATUS_NOT_FOUND;
+ 
+-    if (getifaddrs( &addrs )) return STATUS_NO_MORE_ENTRIES;
++    if (android_getifaddrs( &addrs )) return STATUS_NO_MORE_ENTRIES;
+ 
+     for (entry = addrs; entry; entry = entry->ifa_next)
+     {
+@@ -955,7 +956,7 @@ static NTSTATUS ip_unicast_get_all_parameters( const void *key, UINT key_size, v
+         break;
+     }
+ 
+-    freeifaddrs( addrs );
++    android_freeifaddrs( addrs );
+     return status;
+ }
+ 
+@@ -1075,7 +1076,7 @@ static NTSTATUS ipv4_neighbour_enumerate_all( void *key_data, UINT key_size, voi
+         UINT atf_flags;
+         FILE *fp;
+ 
+-        if (!(fp = fopen( "/proc/net/arp", "r" ))) return STATUS_NOT_SUPPORTED;
++        if (!(fp = android_open_table( "/proc/net/arp" ))) return STATUS_NOT_SUPPORTED;
+ 
+         /* skip header line */
+         ptr = fgets( buf, sizeof(buf), fp );
+@@ -1322,7 +1323,7 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void
+         UINT rtf_flags;
+         FILE *fp;
+ 
+-        if (!(fp = fopen( "/proc/net/route", "r" ))) return STATUS_NOT_SUPPORTED;
++        if (!(fp = android_open_table( "/proc/net/route" ))) return STATUS_NOT_SUPPORTED;
+ 
+         /* skip header line */
+         fgets( buf, sizeof(buf), fp );
+@@ -1580,7 +1581,7 @@ static NTSTATUS ipv6_forward_enumerate_all( void *key_data, UINT key_size, void
+         UINT rtf_flags;
+         FILE *fp;
+ 
+-        if (!(fp = fopen( "/proc/net/ipv6_route", "r" )))
++        if (!(fp = android_open_table( "/proc/net/ipv6_route" )))
+         {
+             *count = 0;
+             return STATUS_SUCCESS;
+diff --git a/dlls/nsiproxy.sys/ndis.c b/dlls/nsiproxy.sys/ndis.c
+index c7d1f73..0132999 100644
+--- a/dlls/nsiproxy.sys/ndis.c
++++ b/dlls/nsiproxy.sys/ndis.c
+@@ -87,6 +87,7 @@
+ #include "wine/unixlib.h"
+ 
+ #include "unix_private.h"
++#include "android_net.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(nsi);
+ 
+@@ -160,6 +161,9 @@ static NTSTATUS if_get_physical( const char *name, UINT *type, IF_PHYSICAL_ADDRE
+ 
+     if (ioctl( fd, SIOCGIFHWADDR, &ifr ))
+     {
++        /* always refused on Android, whatever the interface is */
++        *type = MIB_IF_TYPE_ETHERNET;
++        if (android_get_hwaddr( name, phys_addr->Address )) phys_addr->Length = ETH_ALEN;
+         ret = STATUS_DEVICE_DATA_ERROR;
+         goto err;
+     }
+@@ -309,16 +313,16 @@ static struct if_entry *add_entry( UINT index, char *name )
+ 
+ static unsigned int update_if_table( void )
+ {
+-    struct if_nameindex *indices = if_nameindex(), *entry;
++    struct if_nameindex *indices = android_if_nameindex(), *entry;
+     unsigned int append_count = 0;
+ 
+-    for (entry = indices; entry->if_index; entry++)
++    for (entry = indices; entry && entry->if_index; entry++)
+     {
+         if (!find_entry_from_index( entry->if_index ) && add_entry( entry->if_index, entry->if_name ))
+             ++append_count;
+     }
+ 
+-    if_freenameindex( indices );
++    android_if_freenameindex( indices );
+     return append_count;
+ }
+ 
+@@ -349,7 +353,8 @@ static void ifinfo_fill_dynamic( struct if_entry *entry, struct nsi_ndis_ifinfo_
+         else if (req.ifr_flags & IFF_DORMANT) data->oper_status = IfOperStatusDormant;
+ #endif
+         else data->oper_status = IfOperStatusDown;
+-    } else data->oper_status = IfOperStatusUnknown;
++    }
++    else data->oper_status = IfOperStatusUp; /* the system lists it but hides its state, as Android does */
+ 
+     data->flags.unk = 0;
+     data->flags.not_media_conn = 0;
+@@ -360,7 +365,8 @@ static void ifinfo_fill_dynamic( struct if_entry *entry, struct nsi_ndis_ifinfo_
+         FILE *fp;
+ 
+         sprintf( filename, "/sys/class/net/%s/carrier", entry->if_unix_name );
+-        if (!(fp = fopen( filename, "r" ))) data->media_conn_state = MediaConnectStateUnknown;
++        if (!(fp = fopen( filename, "r" )))
++            data->media_conn_state = data->oper_status == IfOperStatusUp ? MediaConnectStateConnected : MediaConnectStateUnknown;
+         else
+         {
+             if (fgetc( fp ) == '1') data->media_conn_state = MediaConnectStateConnected;
+diff --git a/dlls/nsiproxy.sys/tcp.c b/dlls/nsiproxy.sys/tcp.c
+index 6b1bb9f..13de302 100644
+--- a/dlls/nsiproxy.sys/tcp.c
++++ b/dlls/nsiproxy.sys/tcp.c
+@@ -79,6 +79,7 @@
+ #include "wine/server.h"
+ 
+ #include "unix_private.h"
++#include "android_net.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(nsi);
+ 
+@@ -105,7 +106,7 @@ static NTSTATUS tcp_stats_get_all_parameters( const void *key, UINT key_size, vo
+         FILE *fp;
+ 
+         /* linux merges tcp4 and tcp6 stats, so simply supply that for either family */
+-        if (!(fp = fopen( "/proc/net/snmp", "r" ))) return STATUS_NOT_SUPPORTED;
++        if (!(fp = android_open_table( "/proc/net/snmp" ))) return STATUS_NOT_SUPPORTED;
+ 
+         while ((ptr = fgets( buf, sizeof(buf), fp )))
+         {
+@@ -195,7 +196,7 @@ struct ipv6_addr_scope *get_ipv6_addr_scope_table( unsigned int *size )
+         char buf[512], *ptr;
+         FILE *fp;
+ 
+-        if (!(fp = fopen( "/proc/net/if_inet6", "r" ))) goto failed;
++        if (!(fp = android_open_table( "/proc/net/if_inet6" ))) goto failed;
+ 
+         while ((ptr = fgets( buf, sizeof(buf), fp )))
+         {
+diff --git a/dlls/nsiproxy.sys/udp.c b/dlls/nsiproxy.sys/udp.c
+index 7bb93c9..dbe7ebd 100644
+--- a/dlls/nsiproxy.sys/udp.c
++++ b/dlls/nsiproxy.sys/udp.c
+@@ -81,6 +81,7 @@
+ #include "wine/server.h"
+ 
+ #include "unix_private.h"
++#include "android_net.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(nsi);
+ 
+@@ -117,7 +118,7 @@ static NTSTATUS udp_stats_get_all_parameters( const void *key, UINT key_size, vo
+         char buf[512], *ptr;
+         FILE *fp;
+ 
+-        if (!(fp = fopen( "/proc/net/snmp", "r" ))) return STATUS_NOT_SUPPORTED;
++        if (!(fp = android_open_table( "/proc/net/snmp" ))) return STATUS_NOT_SUPPORTED;
+ 
+         while ((ptr = fgets( buf, sizeof(buf), fp )))
+         {
+@@ -158,7 +159,7 @@ static NTSTATUS udp_stats_get_all_parameters( const void *key, UINT key_size, vo
+         UINT res, i;
+         FILE *fp;
+ 
+-        if (!(fp = fopen( "/proc/net/snmp6", "r" ))) return STATUS_NOT_SUPPORTED;
++        if (!(fp = android_open_table( "/proc/net/snmp6" ))) return STATUS_NOT_SUPPORTED;
+ 
+         while ((ptr = fgets( buf, sizeof(buf), fp )))
+         {
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+index 48da75b..f838eda 100644
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -302,7 +302,7 @@ static void init_unix_codepage(void)
+         int res = strcmp( charset_names[pos].name, charset_name );
+         if (!res)
+         {
+-            if (charset_names[pos].cp != CP_UTF8)
++            if (charset_names[pos].cp != CP_UTF8 && charset_names[pos].cp != 20127)
+             {
+                 char buffer[16];
+                 void *data;
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 3969c2b..90d166a 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1281,7 +1281,7 @@ static const char *init_server_dir( dev_t dev, ino_t ino )
+ {
+     char *dir = NULL;
+ 
+-#ifdef __ANDROID__  /* there's no /tmp dir on Android */
++#if 1  /* there's no /tmp dir on Android */
+     asprintf( &dir, "%s/.wineserver/server-%llx-%llx", config_dir, (unsigned long long)dev, (unsigned long long)ino );
+ #else
+     asprintf( &dir, "/tmp/.wine-%u/server-%llx-%llx", getuid(), (unsigned long long)dev, (unsigned long long)ino );
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index a165071..b766624 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -1666,6 +1666,8 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
+         {
+             NtQuerySystemTime( &now );
+             when = now.QuadPart - when;
++            if (!(diff = user_shared_data->Reserved1)) diff = TICKSPERSEC / 64;
++            when = (when / diff + 1) * diff;  /* until the clock ticks, as in the server, see clock_tick() */
+         }
+ 
+         /* Note that we yield after establishing the desired timeout, but
+diff --git a/dlls/oleaut32/typelib.c b/dlls/oleaut32/typelib.c
+index c4f00ca..8071e1a 100644
+--- a/dlls/oleaut32/typelib.c
++++ b/dlls/oleaut32/typelib.c
+@@ -1215,6 +1215,7 @@ typedef struct tagITypeInfoImpl
+     TLBGuid *guid;
+     TYPEATTR typeattr;
+     TYPEDESC *tdescAlias;
++    WORD pack;              /* alignment asked for with SetAlignment */
+ 
+     ITypeLibImpl * pTypeLib;        /* back pointer to typelib */
+     int index;                  /* index in this typelib; */
+@@ -9129,7 +9130,7 @@ static HRESULT WMSFT_compile_strings(ITypeLibImpl *This,
+         int size;
+ 
+         size = WideCharToMultiByte(CP_ACP, 0, str->str, lstrlenW(str->str), NULL, 0, NULL, NULL);
+-        if (size == 0)
++        if (size == 0 && str->str[0])
+             return E_UNEXPECTED;
+ 
+         size += sizeof(INT16);
+@@ -9153,7 +9154,7 @@ static HRESULT WMSFT_compile_strings(ITypeLibImpl *This,
+ 
+         size = WideCharToMultiByte(CP_ACP, 0, str->str, lstrlenW(str->str),
+                 data + sizeof(INT16), file->string_seg.len - last_offs - sizeof(INT16), NULL, NULL);
+-        if (size == 0) {
++        if (size == 0 && str->str[0]) {
+             free(file->string_seg.data);
+             file->string_seg.data = NULL;
+             return E_UNEXPECTED;
+@@ -9192,7 +9193,7 @@ static HRESULT WMSFT_compile_names(ITypeLibImpl *This,
+         file->header.nametablecount++;
+ 
+         size = WideCharToMultiByte(CP_ACP, 0, str->str, size, NULL, 0, NULL, NULL);
+-        if (size == 0)
++        if (size == 0 && str->str[0])
+             return E_UNEXPECTED;
+ 
+         size += sizeof(MSFT_NameIntro);
+@@ -9219,7 +9220,7 @@ static HRESULT WMSFT_compile_names(ITypeLibImpl *This,
+         size = WideCharToMultiByte(CP_ACP, 0, str->str, lstrlenW(str->str),
+                 data + sizeof(MSFT_NameIntro),
+                 file->name_seg.len - last_offs - sizeof(MSFT_NameIntro), NULL, NULL);
+-        if (size == 0) {
++        if (size == 0 && str->str[0]) {
+             free(file->name_seg.data);
+             return E_UNEXPECTED;
+         }
+@@ -9332,10 +9333,33 @@ static DWORD WMSFT_encode_variant(VARIANT *value, WMSFT_TLBFile *file)
+         if(!mask)
+             mask = 0xffff;
+         return ((0x80 + 0x4 * V_VT(value)) << 24) | (V_UI4(&v) & mask);
++    case VT_EMPTY:
++    case VT_NULL:
++        return (0x80 + 0x4 * arg_type) << 24;
++    case VT_UNKNOWN:
++    case VT_DISPATCH:
++        if(!V_UNKNOWN(&v))
++            return (0x80 + 0x4 * arg_type) << 24;
++        break;
+     }
+ 
+     /* have to allocate space in custdata_seg */
+     switch(arg_type) {
++    case VT_R8:
++    case VT_CY:
++    case VT_DATE:
++    case VT_I8:
++    case VT_UI8: {
++        unsigned short *data;
++
++        file->custdata_seg.data = realloc(file->custdata_seg.data, ret + 12);
++        file->custdata_seg.len = ret + 12;
++        data = (unsigned short *)((char *)file->custdata_seg.data + ret);
++        data[0] = V_VT(value);
++        memcpy(data + 1, &V_I8(&v), 8);
++        data[5] = 0x5757;
++        return ret;
++    }
+     case VT_I4:
+     case VT_R4:
+     case VT_UI4:
+@@ -9611,9 +9635,20 @@ static DWORD WMSFT_compile_typeinfo_aux(ITypeInfoImpl *info,
+          *                                ^has_cust_data
+          *                           ^^^^callconv
+          *                         ^has_param_defaults
++         *                       ^has_retval
+          *                        ^oEntry_is_intresource
+          */
++        for(j = i + 1; j != i; ++j){ /* the next function with the same id, or this one */
++            if(j >= info->typeattr.cFuncs){
++                j = -1;
++                continue;
++            }
++            if(info->funcdescs[j].funcdesc.memid == desc->funcdesc.memid)
++                break;
++        }
++
+         funcrecord->FKCCIC =
++            (j << 16) |
+             desc->funcdesc.funckind |
+             (desc->funcdesc.invkind << 3) |
+             (list_empty(&desc->custdata_list) ? 0 : 0x80) |
+@@ -9630,6 +9665,8 @@ static DWORD WMSFT_compile_typeinfo_aux(ITypeInfoImpl *info,
+         }
+         if(paramdefault_size > 0)
+             funcrecord->FKCCIC |= 0x1000;
++        if(desc->funcdesc.cParams && (desc->funcdesc.lprgelemdescParam[desc->funcdesc.cParams - 1].paramdesc.wParamFlags & PARAMFLAG_FRETVAL))
++            funcrecord->FKCCIC |= 0x4000;
+ 
+         funcrecord->nrargs = desc->funcdesc.cParams;
+         funcrecord->nroargs = desc->funcdesc.cParamsOpt;
+@@ -9845,6 +9882,25 @@ static DWORD WMSFT_compile_typeinfo_ref(ITypeInfoImpl *info, WMSFT_TLBFile *file
+     return offs;
+ }
+ 
++/* a dispinterface that only derives from IDispatch; one that wraps an interface keeps the reference to it */
++static BOOL typeinfo_is_pure_dispinterface(ITypeInfoImpl *info)
++{
++    ITypeInfo *ref;
++    TYPEATTR *attr;
++    BOOL ret = FALSE;
++
++    if (info->typeattr.typekind != TKIND_DISPATCH || (info->typeattr.wTypeFlags & TYPEFLAG_FDUAL))
++        return FALSE;
++    if (FAILED(ITypeInfo2_GetRefTypeInfo(&info->ITypeInfo2_iface, info->impltypes[0].hRef, &ref)))
++        return FALSE;
++    if (SUCCEEDED(ITypeInfo_GetTypeAttr(ref, &attr))) {
++        ret = IsEqualGUID(&attr->guid, &IID_IDispatch);
++        ITypeInfo_ReleaseTypeAttr(ref, attr);
++    }
++    ITypeInfo_Release(ref);
++    return ret;
++}
++
+ static DWORD WMSFT_compile_typeinfo(ITypeInfoImpl *info, INT16 index, WMSFT_TLBFile *file, char *data)
+ {
+     DWORD size;
+@@ -9858,7 +9914,10 @@ static DWORD WMSFT_compile_typeinfo(ITypeInfoImpl *info, INT16 index, WMSFT_TLBF
+         else
+             base->typekind = info->typeattr.typekind;
+         base->typekind |= index << 16; /* TODO: There are some other flags here */
+-        base->typekind |= (info->typeattr.cbAlignment << 11) | (info->typeattr.cbAlignment << 6);
++        base->typekind |= (info->typeattr.cbAlignment << 11) | ((info->pack ? info->pack : info->typeattr.cbAlignment) << 6);
++        base->typekind |= info->pTypeLib->syskind == SYS_WIN64 ? 0x40 : 0x20;
++        if(info->typeattr.wTypeFlags & TYPEFLAG_FDUAL)
++            base->typekind |= 0x10;
+         base->memoffset = WMSFT_compile_typeinfo_aux(info, file);
+         base->res2 = 0;
+         base->res3 = 0;
+@@ -9903,7 +9962,7 @@ static DWORD WMSFT_compile_typeinfo(ITypeInfoImpl *info, INT16 index, WMSFT_TLBF
+             else
+                 base->datatype1 = -1;
+         }else{
+-            if(info->typeattr.cImplTypes > 0)
++            if(info->typeattr.cImplTypes > 0 && !typeinfo_is_pure_dispinterface(info))
+                 base->datatype1 = info->impltypes[0].hRef;
+             else
+                 base->datatype1 = -1;
+@@ -10828,6 +10887,7 @@ static HRESULT WINAPI ICreateTypeInfo2_fnSetAlignment(ICreateTypeInfo2 *iface,
+     TRACE("%p %d\n", This, alignment);
+ 
+     This->typeattr.cbAlignment = alignment;
++    This->pack = alignment;
+ 
+     return S_OK;
+ }
+@@ -11080,6 +11140,51 @@ static HRESULT WINAPI ICreateTypeInfo2_fnSetTypeIdldesc(ICreateTypeInfo2 *iface,
+     return S_OK;
+ }
+ 
++/* gives the members of a structure their places */
++static void typeinfo_layout_record(ITypeInfoImpl *This)
++{
++    ULONG size, total = 0;
++    WORD align, max_align = 1;
++    UINT i;
++
++    for (i = 0; i < This->typeattr.cVars; ++i) {
++        VARDESC *desc = &This->vardescs[i].vardesc;
++
++        if (desc->varkind != VAR_PERINSTANCE)
++            continue;
++        if (FAILED(TLB_size_instance(This, This->pTypeLib->syskind, &desc->elemdescVar.tdesc, &size, &align)))
++            continue;
++        switch (desc->elemdescVar.tdesc.vt) {
++        case VT_R8:
++        case VT_I8:
++        case VT_UI8:
++        case VT_CY:
++        case VT_DATE:
++        case VT_DECIMAL:
++        case VT_VARIANT:
++            align = 8;
++            break;
++        }
++        if (This->pack && align > This->pack)
++            align = This->pack;
++        if (!align)
++            align = 1;
++        max_align = max(max_align, align);
++
++        if (This->typeattr.typekind == TKIND_UNION) {
++            desc->oInst = 0;
++            total = max(total, size);
++        } else {
++            total = (total + align - 1) / align * align;
++            desc->oInst = total;
++            total += size;
++        }
++    }
++
++    This->typeattr.cbAlignment = max_align;
++    This->typeattr.cbSizeInstance = (total + max_align - 1) / max_align * max_align;
++}
++
+ static HRESULT WINAPI ICreateTypeInfo2_fnLayOut(ICreateTypeInfo2 *iface)
+ {
+     ITypeInfoImpl *This = info_impl_from_ICreateTypeInfo2(iface);
+@@ -11136,15 +11241,18 @@ static HRESULT WINAPI ICreateTypeInfo2_fnLayOut(ICreateTypeInfo2 *iface)
+             hres = S_OK;
+         } else
+             return hres;
+-    } else if (This->typeattr.typekind == TKIND_DISPATCH)
+-        This->typeattr.cbSizeVft = 7 * This->pTypeLib->ptr_size;
+-    else
++    } else /* a dispinterface counts only its own functions */
+         This->typeattr.cbSizeVft = 0;
+ 
++    if (This->typeattr.typekind == TKIND_RECORD || This->typeattr.typekind == TKIND_UNION)
++        typeinfo_layout_record(This);
++
+     func_desc = This->funcdescs;
+     i = 0;
+     while (i < This->typeattr.cFuncs) {
+-        if (!(func_desc->funcdesc.oVft & 0x1))
++        if (func_desc->funcdesc.funckind == FUNC_DISPATCH)
++            func_desc->funcdesc.oVft = 0;
++        else if (!(func_desc->funcdesc.oVft & 0x1))
+             func_desc->funcdesc.oVft = This->typeattr.cbSizeVft;
+ 
+         if ((func_desc->funcdesc.oVft & 0xFFFC) > user_vft)
+@@ -11307,32 +11415,76 @@ static HRESULT WINAPI ICreateTypeInfo2_fnSetFuncCustData(ICreateTypeInfo2 *iface
+         UINT index, REFGUID guid, VARIANT *varVal)
+ {
+     ITypeInfoImpl *This = info_impl_from_ICreateTypeInfo2(iface);
+-    FIXME("%p %u %s %p - stub\n", This, index, debugstr_guid(guid), varVal);
+-    return E_NOTIMPL;
++    TLBGuid *tlbguid;
++
++    TRACE("%p %u %s %p\n", This, index, debugstr_guid(guid), varVal);
++
++    if (!guid || !varVal)
++        return E_INVALIDARG;
++    if (index >= This->typeattr.cFuncs)
++        return TYPE_E_ELEMENTNOTFOUND;
++
++    if (!(tlbguid = TLB_append_guid(&This->pTypeLib->guid_list, guid, -1)))
++        return E_OUTOFMEMORY;
++
++    return TLB_set_custdata(&This->funcdescs[index].custdata_list, tlbguid, varVal);
+ }
+ 
+ static HRESULT WINAPI ICreateTypeInfo2_fnSetParamCustData(ICreateTypeInfo2 *iface,
+         UINT funcIndex, UINT paramIndex, REFGUID guid, VARIANT *varVal)
+ {
+     ITypeInfoImpl *This = info_impl_from_ICreateTypeInfo2(iface);
+-    FIXME("%p %u %u %s %p - stub\n", This, funcIndex, paramIndex, debugstr_guid(guid), varVal);
+-    return E_NOTIMPL;
++    TLBGuid *tlbguid;
++
++    TRACE("%p %u %u %s %p\n", This, funcIndex, paramIndex, debugstr_guid(guid), varVal);
++
++    if (!guid || !varVal)
++        return E_INVALIDARG;
++    if (funcIndex >= This->typeattr.cFuncs || paramIndex >= This->funcdescs[funcIndex].funcdesc.cParams)
++        return TYPE_E_ELEMENTNOTFOUND;
++
++    if (!(tlbguid = TLB_append_guid(&This->pTypeLib->guid_list, guid, -1)))
++        return E_OUTOFMEMORY;
++
++    return TLB_set_custdata(&This->funcdescs[funcIndex].pParamDesc[paramIndex].custdata_list, tlbguid, varVal);
+ }
+ 
+ static HRESULT WINAPI ICreateTypeInfo2_fnSetVarCustData(ICreateTypeInfo2 *iface,
+         UINT index, REFGUID guid, VARIANT *varVal)
+ {
+     ITypeInfoImpl *This = info_impl_from_ICreateTypeInfo2(iface);
+-    FIXME("%p %u %s %p - stub\n", This, index, debugstr_guid(guid), varVal);
+-    return E_NOTIMPL;
++    TLBGuid *tlbguid;
++
++    TRACE("%p %u %s %p\n", This, index, debugstr_guid(guid), varVal);
++
++    if (!guid || !varVal)
++        return E_INVALIDARG;
++    if (index >= This->typeattr.cVars)
++        return TYPE_E_ELEMENTNOTFOUND;
++
++    if (!(tlbguid = TLB_append_guid(&This->pTypeLib->guid_list, guid, -1)))
++        return E_OUTOFMEMORY;
++
++    return TLB_set_custdata(&This->vardescs[index].custdata_list, tlbguid, varVal);
+ }
+ 
+ static HRESULT WINAPI ICreateTypeInfo2_fnSetImplTypeCustData(ICreateTypeInfo2 *iface,
+         UINT index, REFGUID guid, VARIANT *varVal)
+ {
+     ITypeInfoImpl *This = info_impl_from_ICreateTypeInfo2(iface);
+-    FIXME("%p %u %s %p - stub\n", This, index, debugstr_guid(guid), varVal);
+-    return E_NOTIMPL;
++    TLBGuid *tlbguid;
++
++    TRACE("%p %u %s %p\n", This, index, debugstr_guid(guid), varVal);
++
++    if (!guid || !varVal)
++        return E_INVALIDARG;
++    if (index >= This->typeattr.cImplTypes)
++        return TYPE_E_ELEMENTNOTFOUND;
++
++    if (!(tlbguid = TLB_append_guid(&This->pTypeLib->guid_list, guid, -1)))
++        return E_OUTOFMEMORY;
++
++    return TLB_set_custdata(&This->impltypes[index].custdata_list, tlbguid, varVal);
+ }
+ 
+ static HRESULT WINAPI ICreateTypeInfo2_fnSetHelpStringContext(ICreateTypeInfo2 *iface,
+diff --git a/dlls/win32u/input.c b/dlls/win32u/input.c
+index 1fbf8c4..d4715ac 100644
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -674,6 +674,9 @@ UINT WINAPI NtUserSendInput( UINT count, INPUT *inputs, int size )
+         return 0;
+     }
+ 
++    /* the AndroViewer display driver passes it to the phone */
++    if (user_driver->pWindowMessage( 0, WM_WINE_FIRST_DRIVER_MSG, count, (LPARAM)inputs )) return count;
++
+     for (i = 0; i < count; i++)
+     {
+         INPUT input = inputs[i];
+diff --git a/dlls/win32u/menu.c b/dlls/win32u/menu.c
+index 1bcc7fa..33c42fc 100644
+--- a/dlls/win32u/menu.c
++++ b/dlls/win32u/menu.c
+@@ -4446,15 +4446,9 @@ void track_keyboard_menu_bar( HWND hwnd, UINT wparam, WCHAR ch )
+     while (is_win_menu_disallowed( hwnd ))
+         if (!(hwnd = NtUserGetAncestor( hwnd, GA_PARENT ))) return;
+ 
+-    /* check if we have to track a system menu */
++    /* AndroViewer: title bars are hidden, so a system menu opened by a key would be invisible and swallow the keys after it */
+     menu = get_menu( hwnd );
+-    if (!menu || is_iconic( hwnd ) || ch == ' ')
+-    {
+-        if (!(get_window_long( hwnd, GWL_STYLE ) & WS_SYSMENU)) return;
+-        menu = get_win_sys_menu( hwnd );
+-        item = 0;
+-        wparam |= HTSYSMENU; /* prevent item lookup */
+-    }
++    if (!menu || is_iconic( hwnd ) || ch == ' ') return;
+     if (get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_LAYOUTRTL) flags |= TPM_LAYOUTRTL;
+ 
+     if (!is_menu( menu )) return;
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 026403a..afd31f9 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -2192,7 +2192,7 @@ static BOOL update_display_cache_from_registry( UINT64 serial )
+ 
+             monitor->id = monitor_id;
+             monitor->source = source_acquire( source );
+-            monitor->handle = UlongToHandle( ++monitor_count );
++            monitor->handle = UlongToHandle( 0x10001 + 2 * monitor_count++ ); /* on Windows these are never small numbers */
+             if (source->monitor_count++) monitor->is_clone = TRUE;
+         }
+ 
+@@ -4255,7 +4255,7 @@ BOOL WINAPI NtUserEnumDisplayMonitors( HDC hdc, RECT *rect, MONITORENUMPROC proc
+         else ret = FALSE;
+     }
+     if (enum_info != enum_buf) free( enum_info );
+-    return ret;
++    return !!ret;
+ }
+ 
+ static BOOL get_monitor_info( HMONITOR handle, MONITORINFO *info, UINT dpi )
+diff --git a/dlls/wow64win/user.c b/dlls/wow64win/user.c
+index 318adde..5e59378 100644
+--- a/dlls/wow64win/user.c
++++ b/dlls/wow64win/user.c
+@@ -4081,9 +4081,10 @@ NTSTATUS WINAPI wow64_NtUserRemoveClipboardFormatListener( UINT *args )
+ 
+ NTSTATUS WINAPI wow64_NtUserRegisterWindowMessage( UINT *args )
+ {
+-    UNICODE_STRING *name = get_ptr( &args );
++    const UNICODE_STRING32 *name32 = get_ptr( &args );
++    UNICODE_STRING name;
+ 
+-    return NtUserRegisterWindowMessage( name );
++    return NtUserRegisterWindowMessage( unicode_str_32to64( &name, name32 ) );
+ }
+ 
+ NTSTATUS WINAPI wow64_NtUserRemoveMenu( UINT *args )
+diff --git a/programs/explorer/desktop.c b/programs/explorer/desktop.c
+index ce70c5d..c7bd3e2 100644
+--- a/programs/explorer/desktop.c
++++ b/programs/explorer/desktop.c
+@@ -40,7 +40,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(explorer);
+ #define DESKTOP_CLASS_ATOM ((LPCWSTR)MAKEINTATOM(32769))
+ #define DESKTOP_ALL_ACCESS 0x01ff
+ 
+-static const WCHAR default_driver[] = L"mac,x11,wayland";
++static const WCHAR default_driver[] = L"androviewer";
+ 
+ static BOOL using_root = TRUE;
+ 
+diff --git a/programs/wineboot/wineboot.c b/programs/wineboot/wineboot.c
+index 02d192a..662c208 100644
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -821,10 +821,13 @@ static void create_computer_name_keys(void)
+     struct addrinfo hints = {0}, *res;
+     char *dot, buffer[256], *name = buffer;
+     HKEY key, subkey;
++    DWORD given;
+ 
+-    if (gethostname( buffer, sizeof(buffer) )) return;
++    /* Android calls every phone localhost, so the app supplies the name */
++    given = GetEnvironmentVariableA( "ANDROVIEWER_NAME", buffer, sizeof(buffer) );
++    if (!given && gethostname( buffer, sizeof(buffer) )) return;
+     hints.ai_flags = AI_CANONNAME;
+-    if (!getaddrinfo( buffer, NULL, &hints, &res ) &&
++    if (!given && !getaddrinfo( buffer, NULL, &hints, &res ) &&
+         res->ai_canonname && strcasecmp(res->ai_canonname, "localhost") != 0)
+         name = res->ai_canonname;
+     dot = strchr( name, '.' );
+diff --git a/server/fd.c b/server/fd.c
+index bb0e90d..509cf80 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -74,6 +74,7 @@
+ #undef LIST_INIT
+ #undef LIST_ENTRY
+ #endif
++#include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <sys/time.h>
+ #ifdef MAJOR_IN_MKDEV
+@@ -338,7 +339,6 @@ timeout_t current_time;
+ timeout_t monotonic_time;
+ 
+ struct _KUSER_SHARED_DATA *user_shared_data = NULL;
+-static const timeout_t user_shared_data_timeout = 16 * 10000;
+ 
+ static void atomic_store_ulong(volatile ULONG *ptr, ULONG value)
+ {
+@@ -362,6 +362,34 @@ static void atomic_store_long(volatile LONG *ptr, LONG value)
+ #endif
+ }
+ 
++static timeout_t busy_until;
++
++/* The network has something for a program, which may now have more to do. */
++void keep_clock_fast(void)
++{
++    busy_until = monotonic_time + 2 * TICKS_PER_SEC;
++}
++
++/* On Windows timeouts end when the clock ticks, 64 times a second. Programs that sleep for 1 ms in a loop rely on it.
++ * While nobody uses the programs, the AndroViewer app writes a '1' into a file. Then 4 ticks have to do, so that the phone can rest. */
++static timeout_t clock_tick(void)
++{
++    static const volatile char *rest;
++    static int looked;
++    const char *name;
++    struct stat st;
++    void *ptr;
++    int fd;
++
++    if (!looked && (name = getenv( "ANDROVIEWER_REST" )) && (fd = open( name, O_RDONLY )) != -1)
++    {
++        if (!fstat( fd, &st ) && st.st_size && (ptr = mmap( NULL, 1, PROT_READ, MAP_SHARED, fd, 0 )) != MAP_FAILED) rest = ptr;
++        close( fd );
++    }
++    looked = 1;
++    return TICKS_PER_SEC / (rest && *rest == '1' && monotonic_time > busy_until ? 4 : 64);
++}
++
+ static void set_user_shared_data_time(void)
+ {
+     timeout_t tick_count = monotonic_time / 10000;
+@@ -398,6 +426,7 @@ static void set_user_shared_data_time(void)
+     atomic_store_ulong(&user_shared_data->TickCount.LowPart, tick_count);
+     atomic_store_long(&user_shared_data->TickCount.High1Time, tick_count >> 32);
+     atomic_store_ulong(&user_shared_data->TickCountLowDeprecated, tick_count);
++    atomic_store_ulong(&user_shared_data->Reserved1, clock_tick());   /* for NtDelayExecution */
+ }
+ 
+ void set_current_time(void)
+@@ -410,6 +439,12 @@ void set_current_time(void)
+     if (user_shared_data) set_user_shared_data_time();
+ }
+ 
++static timeout_t next_tick( timeout_t when )
++{
++    timeout_t tick = clock_tick();
++    return (when / tick + 1) * tick;
++}
++
+ /* add a timeout user */
+ struct timeout_user *add_timeout_user( timeout_t when, timeout_callback func, void *private )
+ {
+@@ -418,6 +453,8 @@ struct timeout_user *add_timeout_user( timeout_t when, timeout_callback func, vo
+ 
+     if (!(user = mem_alloc( sizeof(*user) ))) return NULL;
+     user->when     = timeout_to_abstime( when );
++    if (user->when > current_time) user->when = next_tick( user->when );
++    else if (-user->when > monotonic_time) user->when = -next_tick( -user->when );
+     user->callback = func;
+     user->private  = private;
+ 
+@@ -880,7 +917,7 @@ static void remove_poll_user( struct fd *fd, int user )
+  * and full nanosecond precision in the timespec parameter if given */
+ static int get_next_timeout( struct timespec *ts )
+ {
+-    timeout_t ret = user_shared_data ? user_shared_data_timeout : -1;
++    timeout_t ret = user_shared_data ? clock_tick() : -1;
+ 
+     if (!list_empty( &abs_timeout_list ) || !list_empty( &rel_timeout_list ))
+     {
+diff --git a/server/file.h b/server/file.h
+index 4510a8b..f8d175f 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -155,6 +155,7 @@ static inline timeout_t abstime_to_timeout( abstime_t abstime )
+ }
+ 
+ extern void set_current_time( void );
++extern void keep_clock_fast( void );
+ extern struct timeout_user *add_timeout_user( timeout_t when, timeout_callback func, void *private );
+ extern void remove_timeout_user( struct timeout_user *user );
+ extern const char *get_timeout_str( timeout_t timeout );
+diff --git a/server/hook.c b/server/hook.c
+index 4c55c56..b98195f 100644
+--- a/server/hook.c
++++ b/server/hook.c
+@@ -134,6 +134,9 @@ static int run_hook_in_thread( struct hook *hook, struct thread *thread )
+     if ((hook->flags & WINEVENT_SKIPOWNPROCESS) && hook->process == thread->process) return 0;
+     if (hook->thread && hook->thread != thread) return 0;
+     if ((hook->flags & WINEVENT_SKIPOWNTHREAD) && hook->thread == thread) return 0;
++    /* a library can't be loaded into a process of the other word size, and must not hide the hooks behind it */
++    if (hook->module && (hook->flags & WINEVENT_INCONTEXT) &&
++        is_machine_64bit( hook->owner->process->machine ) != is_machine_64bit( thread->process->machine )) return 0;
+     return 1;
+ }
+ 
+diff --git a/server/main.c b/server/main.c
+index e014ec5..ed5c30f 100644
+--- a/server/main.c
++++ b/server/main.c
+@@ -212,9 +212,30 @@ static void sigterm_handler( int signum )
+     exit(1);  /* make sure atexit functions get called */
+ }
+ 
++#if defined(__linux__) && defined(__aarch64__)
++#include <errno.h>
++#include <ucontext.h>
++/* Android kills a process for system calls it does not know. Let them fail like on an old kernel instead. */
++static void refused_syscall( int sig, siginfo_t *info, void *context )
++{
++    ucontext_t *uc = context;
++    if (debug_level) fprintf( stderr, "wineserver: system call %d refused\n", info->si_syscall );
++    uc->uc_mcontext.regs[0] = -ENOSYS;
++}
++#endif
++
+ int main( int argc, char *argv[] )
+ {
+     setvbuf( stderr, NULL, _IOLBF, 0 );
++#if defined(__linux__) && defined(__aarch64__)
++    {
++        struct sigaction action = { .sa_sigaction = refused_syscall, .sa_flags = SA_SIGINFO | SA_NODEFER };
++        sigaction( SIGSYS, &action, NULL );
++        sigemptyset( &action.sa_mask );   /* the program that starts us may have blocked signals */
++        sigaddset( &action.sa_mask, SIGSYS );
++        sigprocmask( SIG_UNBLOCK, &action.sa_mask, NULL );
++    }
++#endif
+     server_argv0 = argv[0];
+     parse_options( argc, argv, "d::fhk::p::vw", long_options, option_callback );
+ 
+diff --git a/server/registry.c b/server/registry.c
+index dba7e0f..1efac0e 100644
+--- a/server/registry.c
++++ b/server/registry.c
+@@ -1854,6 +1854,9 @@ static void init_supported_machines(void)
+     supported_machines[count++] = IMAGE_FILE_MACHINE_I386;
+ #elif defined(__arm__)
+     if (prefix_type == PREFIX_32BIT) supported_machines[count++] = IMAGE_FILE_MACHINE_ARMNT;
++#elif defined(ANDROVIEWER_X86_CLIENTS)  /* ARM64 server for translated x86 programs */
++    supported_machines[count++] = IMAGE_FILE_MACHINE_AMD64;
++    supported_machines[count++] = IMAGE_FILE_MACHINE_I386;
+ #elif defined(__aarch64__)
+     if (prefix_type == PREFIX_64BIT)
+     {
+diff --git a/server/request.c b/server/request.c
+index 2254315..1e1da97 100644
+--- a/server/request.c
++++ b/server/request.c
+@@ -639,7 +639,7 @@ static char *create_server_dir( int force )
+ 
+     /* create the base directory if needed */
+ 
+-#ifdef __ANDROID__  /* there's no /tmp dir on Android */
++#if 1  /* there's no /tmp dir on Android */
+     if (asprintf( &base_dir, "%s/.wineserver", config_dir ) == -1)
+         fatal_error( "out of memory\n" );
+ #else
+diff --git a/server/sock.c b/server/sock.c
+index e064f86..ab3b905 100644
+--- a/server/sock.c
++++ b/server/sock.c
+@@ -1417,6 +1417,7 @@ static void sock_poll_event( struct fd *fd, int event )
+     if (debug_level)
+         fprintf(stderr, "socket %p select event: %x\n", sock, event);
+ 
++    keep_clock_fast();
+     if (event & (POLLERR | POLLHUP))
+         error = sock_error( sock, &event );
+ 
+@@ -2841,6 +2842,9 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+ 
+         if (sock->state != SOCK_CONNECTED && sock->state != SOCK_CONNECTIONLESS)
+         {
++            /* On Windows the attempt goes on. A program that has given up on it does not expect that:
++             * UltraViewer then keeps a connection that it never uses, and waits two minutes. */
++            if (sock->state == SOCK_CONNECTING && how == SD_BOTH) shutdown( unix_fd, SHUT_RDWR );
+             set_error( STATUS_INVALID_CONNECTION );
+             return;
+         }

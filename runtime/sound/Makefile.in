@@ -1,0 +1,6 @@
+MODULE    = wineandrosound.drv
+UNIXLIB   = wineandrosound.so
+UNIX_LIBS = $(PTHREAD_LIBS)
+
+SOURCES = \
+	sound.c

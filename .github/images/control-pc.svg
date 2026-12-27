@@ -1,0 +1,244 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="448" viewBox="0 0 960 448" id="still" role="img" aria-labelledby="title desc">
+  <title id="title">How a tap on Android becomes a click on Windows</title>
+  <desc id="desc">AndroViewer sends a left click through UltraViewer. The Photos window opens on the PC, then appears on the phone.</desc>
+  <style>
+    text { font-family: "Segoe UI", Arial, sans-serif; text-anchor: middle; fill: #f6f9ff }
+    .label { font-size: 26px; font-weight: 650; letter-spacing: -.5px }
+    .sub { font-size: 18px; fill: #bac4d2 }
+    .route { font-weight: 600; font-size: 20px }
+    .accent { fill: #5baaff }
+    .caption { font-size: 25px; font-weight: 600; letter-spacing: -.35px }
+    .motion { animation: var(--scene) 10s ease-in-out infinite both }
+    .brief { opacity: 0 }
+    .time { animation-timing-function: linear }
+    @keyframes hide { from, to { opacity: 0 } }
+    /* The finger moves the pointer, then taps once. The PC updates first. */
+    @keyframes finger {
+      0%, 3%, 100% { opacity: 0 }
+      5%, 10% { opacity: 1; transform: translate(0, 0) }
+      18% { opacity: 1; transform: translate(58px, 42px) }
+      20%, 29% { opacity: 0; transform: translate(58px, 42px) }
+      31%, 34% { opacity: 1; transform: translate(58px, 42px) scale(.75) }
+      38% { opacity: 0; transform: translate(58px, 42px) scale(1.4) }
+    }
+    @keyframes pointer {
+      0%, 10%, 100% { transform: translate(-84px, -73px) }
+      18%, 92% { transform: translate(0, 0) }
+    }
+    @keyframes remotePointer {
+      0%, 12%, 100% { transform: translate(-84px, -73px) }
+      20%, 92% { transform: translate(0, 0) }
+    }
+    @keyframes click {
+      0%, 34% { opacity: 0; transform: translateX(0) }
+      36%, 48% { opacity: 1 }
+      50%, 100% { opacity: 0; transform: translateX(140px) }
+    }
+    @keyframes ripple {
+      0%, 48% { transform: scale(.3); opacity: 0 }
+      50% { transform: scale(.5); opacity: 1 }
+      57%, 100% { transform: scale(1.65); opacity: 0 }
+    }
+    @keyframes pcPhoto {
+      0%, 51%, 97%, 100% { transform: translate(94px, 135px) scale(.5); opacity: 0 }
+      56%, 92% { transform: translate(0, 0) scale(1); opacity: 1 }
+    }
+    @keyframes screen {
+      0%, 62% { opacity: 0; transform: translateX(140px) }
+      64%, 77% { opacity: 1 }
+      79%, 100% { opacity: 0; transform: translateX(0) }
+    }
+    @keyframes phonePhoto {
+      0%, 78%, 97%, 100% { opacity: 0 }
+      81%, 92% { opacity: 1 }
+    }
+    /* Chapter captions and the thin track above them share the scene clock. */
+    @keyframes elapsed { from { transform: scaleX(0) } to { transform: scaleX(1) } }
+    @keyframes part1 { 0%, 21%, 100% { opacity: 0 } 1.5%, 19.5% { opacity: 1 } }
+    @keyframes part2 { 0%, 21%, 49%, 100% { opacity: 0 } 22.5%, 47.5% { opacity: 1 } }
+    @keyframes part3 { 0%, 49%, 64%, 100% { opacity: 0 } 50.5%, 62.5% { opacity: 1 } }
+    @keyframes part4 { 0%, 64%, 80%, 100% { opacity: 0 } 65.5%, 78.5% { opacity: 1 } }
+    @keyframes part5 { 0%, 80%, 100% { opacity: 0 } 81.5%, 98.5% { opacity: 1 } }
+    :target .motion { animation: none }
+    @media (prefers-reduced-motion: reduce) {
+      .motion { animation: none }
+    }
+    @media (max-width: 560px) {
+      .label { font-size: 30px }
+      .sub, .route { font-size: 23px }
+      .caption { font-size: 29px }
+    }
+  </style>
+  <defs>
+    <radialGradient id="light">
+      <stop stop-color="#5baaff" stop-opacity=".2"/><stop offset="1" stop-color="#5baaff" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r=".85" fill="#a6b7ce" opacity=".15"/>
+    </pattern>
+    <linearGradient id="edge" x2=".14" y2="1">
+      <stop stop-color="#b7c1d0"/><stop offset=".27" stop-color="#495162"/>
+      <stop offset=".59" stop-color="#222934"/><stop offset="1" stop-color="#697689"/>
+    </linearGradient>
+    <linearGradient id="stand" x2="0" y2="1">
+      <stop stop-color="#161921"/><stop offset=".65" stop-color="#8992a2"/>
+      <stop offset=".76" stop-color="#c1c8d4"/><stop offset="1" stop-color="#535d6c"/>
+    </linearGradient>
+    <radialGradient id="shadow">
+      <stop stop-color="#000" stop-opacity=".95"/><stop offset="1" stop-color="#000" stop-opacity="0"/>
+    </radialGradient>
+    <g id="monitor">
+      <ellipse cx="187" cy="265" rx="180" ry="10" fill="url(#shadow)"/>
+      <path d="M167 227h40l4 24 35 9v4H128v-4l35-9z" fill="url(#stand)"/>
+      <path d="M129 260h116" stroke="#d6dce5" stroke-width="1.4"/>
+      <rect x="1" y="1" width="372" height="230" rx="11" stroke="url(#edge)" stroke-width="2" fill="#050609"/>
+      <circle cx="352" cy="228" r="1.25" fill="#e1e6f0"/>
+    </g>
+    <g id="cursor" stroke="#0b101b" stroke-width="1.45" stroke-linejoin="round">
+      <path transform="scale(.76)" d="M0 0v21l5.3-5.1 4.1 9.2 4-1.9-4.2-9.1h7.3z" fill="#fff"/>
+    </g>
+
+    <!-- Original landscape, used as the photo on both screens. -->
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#4947ab"/><stop offset=".33" stop-color="#eb8391"/>
+      <stop offset=".58" stop-color="#ffcd85"/><stop offset="1" stop-color="#5a60b9"/>
+    </linearGradient>
+    <linearGradient id="lake" x2=".3" y2="1">
+      <stop stop-color="#ffaf8a"/><stop offset=".35" stop-color="#cb799d"/><stop offset="1" stop-color="#5356a0"/>
+    </linearGradient>
+    <path id="pine" d="M0-33l-4 11 2-1-5 9 3-1-5 9 3-1-5 7h22L6-7l3 1-5-9 3 1-5-9 2 1z"/>
+    <g id="photo">
+      <path fill="url(#sky)" d="M0 0h300v150H0z"/>
+      <circle cx="165" cy="65" r="32" fill="#ffcb88" opacity=".3"/>
+      <circle cx="165" cy="65" r="23" fill="#fff1b7"/>
+      <path fill="#ffb596" opacity=".55" d="M0 24l74 6 30 3-75-1L0 30zm213 12 59-9 28-2v8zm-107 6 31 1 19 2-55-1z"/>
+      <path fill="#c46785" d="M0 62l45-17 59 26 20-11 35 17 55-24 26 9 60-28v67H0z"/>
+      <path fill="#624780" d="M0 50l24-11 50 26 11-5 59 28 22-7 14 4 53-21 14 4 53-12v47H0z"/>
+      <path fill="#392e64" d="M0 62l69 27 36-13 20 10 30 7 33 1 41-13 38-5 33-17v51H0z"/>
+      <path fill="url(#lake)" d="M0 96h300v54H0z"/>
+      <path fill="#ffcf9a" d="M132 96h64l-32 3 18 2-30 2 29 2-19 3 28 2-54 2 22-5-16-3 13-4zM148 115h33l-25 3zm-26 8h51l-31 2z"/>
+      <path fill="#1d204d" d="M0 68q36 12 60 23l62 13H0zm300 9-77 23-26 6h103z"/>
+      <g fill="#101432">
+        <path d="M0 100l71 14 35 19 71 17H0zm300-4-39 14-50 23-51 17h140z"/>
+        <use href="#pine" transform="translate(28 112) scale(1.8)"/><use href="#pine" transform="translate(51 121) scale(1.45)"/>
+        <use href="#pine" transform="translate(68 124) scale(.9)"/><use href="#pine" transform="translate(85 130) scale(.62)"/>
+        <use href="#pine" transform="translate(282 114) scale(1.7)"/><use href="#pine" transform="translate(258 124) scale(1.2)"/>
+        <use href="#pine" transform="translate(239 125) scale(.83)"/>
+      </g>
+      <path d="M122 34q4-2 7 2 2-5 7-4m-30 9q3-1 5 2 2-4 5-3m18-16q3-1 5 2 2-4 5-3" fill="none" stroke="#3e295b" stroke-width="1.6" stroke-linecap="round"/>
+    </g>
+    <linearGradient id="blue" x2=".8" y2="1">
+      <stop stop-color="#061537"/><stop offset=".56" stop-color="#16379c"/><stop offset="1" stop-color="#071647"/>
+    </linearGradient>
+    <linearGradient id="ribbon" x2=".1" y2=".93">
+      <stop stop-color="#5fcbff"/><stop offset=".18" stop-color="#1e88ff"/>
+      <stop offset=".62" stop-color="#2340dd"/><stop offset="1" stop-color="#11136a"/>
+    </linearGradient>
+    <linearGradient id="curl" x1="0" y1="1" x2=".4" y2="0">
+      <stop stop-color="#9695ff"/><stop offset=".5" stop-color="#4340ba"/><stop offset="1" stop-color="#141c76"/>
+    </linearGradient>
+    <clipPath id="display"><rect width="358" height="216" rx="3"/></clipPath>
+    <g id="desktop" clip-path="url(#display)">
+      <rect width="358" height="216" fill="url(#blue)"/>
+      <path d="M-40 156C138 178 54-49 254 58S388 28 431 20v201H-40z" fill="url(#curl)"/>
+      <path d="M-8 182C124 185 134 18 238 37C304 49 344 109 378 100v120H-8z" fill="url(#ribbon)"/>
+      <path d="M5 216C211 173 97 70 258 62C308 59 373 149 397 116v108z" fill="url(#ribbon)"/>
+      <path d="M58 220C231 201 125 46 384 95v125z" fill="url(#ribbon)"/>
+      <path d="M112 217C263 192 162 81 361 121v98z" fill="url(#ribbon)"/>
+      <path d="M231 220Q244 133 374 143v80z" fill="url(#curl)"/>
+      <rect y="186" width="358" height="30" fill="#0c1333" opacity=".93"/>
+      <path d="M113 194h7v7h-7zm9 0h7v7h-7zm-9 9h7v7h-7zm9 0h7v7h-7z" fill="#44baff"/>
+      <g stroke="#e0ebff" stroke-width="2.2" fill="none"><circle cx="148" cy="200" r="5.5"/><path d="M152 204l5 5"/></g>
+      <path d="M168 195h7l2 2h9v12h-18z" fill="#ffb52c"/><path d="M168 200h18v9h-18z" fill="#ffdb6e"/>
+      <rect x="192" y="188" width="26" height="26" rx="5" fill="#354a77"/>
+      <rect x="196" y="193" width="18" height="16" rx="2" fill="#70d5ff"/>
+      <path d="M196 206l6-7 5 5 3-2 4 4v3h-18z" fill="#2850df"/><circle cx="209" cy="197" r="2" fill="white"/>
+      <path d="M202 212h6" stroke="#b3cbff" stroke-width="2" stroke-linecap="round"/>
+      <rect x="226" y="194" width="17" height="15" rx="2" fill="#d9e6ff"/><path d="M227 196l8 6 7-6" fill="none" stroke="#4874be" stroke-width="2"/>
+      <text x="332" y="205" font-size="12">9:41</text>
+    </g>
+    <g id="window">
+      <rect x="28" y="10" width="302" height="170" rx="6" fill="#10131c" stroke="#93a3bf"/>
+      <text x="57" y="24" font-size="11">Photos</text>
+      <path d="M274 19h8m12-3h6v6h-6zm18 0 6 6m-6 0 6-6" fill="none" stroke="#e6effa"/>
+      <use href="#photo" x="29" y="29"/>
+    </g>
+    <!-- The session rail, from Keyboard down to Disconnect. -->
+    <g id="rail" fill="none" stroke="#f5f7fd" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round">
+      <rect x="-9" y="-5" width="18" height="11" rx="2"/>
+      <path d="M-5-1h.2M-2-1h.2M2-1h.2M5-1h.2M-3 2h6M-2 17h5v5h-5zm-7 7h5v5h-5zm7 0h5v5h-5zm7 0h5v5H5z"/>
+      <path d="M-5 40v13l4-3 2 5 3-1-2-5h5zM0 78V65m-6 6 6-6 6 6M0 89v13m-6-6 6 6 6-6M-7 114H7m-14 5H7m-14 5H7m-12 13 10 10m-10 0 10-10"/>
+    </g>
+  </defs>
+  <rect x="1" y="1" width="958" height="446" rx="18" fill="#090c12" stroke="#303640" stroke-width="2"/>
+  <rect x="5" y="5" width="950" height="365" rx="16" fill="url(#grid)"/>
+  <ellipse cx="200" cy="218" rx="300" ry="190" fill="url(#light)"/>
+  <ellipse cx="749" cy="218" rx="310" ry="190" fill="url(#light)"/>
+  <text class="label" x="200" y="40">AndroViewer</text>
+  <text class="sub" x="200" y="66">UltraViewer inside the app</text>
+  <text class="label" x="749" y="40">Windows PC</text>
+  <text class="sub" x="749" y="66">UltraViewer for Windows</text>
+
+  <!-- The phone shows the session in landscape with a separate pointer and finger. -->
+  <ellipse cx="200" cy="319" rx="190" ry="16" fill="url(#shadow)"/>
+  <path d="M68 131h31m17 0h53" stroke="#9ba6b9" stroke-width="4" stroke-linecap="round"/>
+  <rect x="25" y="132" width="350" height="178" rx="28" fill="#020305" stroke="url(#edge)" stroke-width="3"/>
+  <circle cx="37" cy="221" r="4.5" fill="#101826" stroke="#252e3c"/>
+  <g transform="translate(48 140) scale(.75)" clip-path="url(#display)">
+    <use href="#desktop"/>
+    <use href="#window" class="motion" style="--scene:phonePhoto"/>
+    <g transform="translate(205 195)"><use class="motion" style="--scene:pointer" href="#cursor"/></g>
+    <g transform="translate(78 87)">
+      <g class="motion brief" style="--scene:finger">
+        <circle r="23" fill="#60caff" fill-opacity=".42" stroke="white" stroke-width="3"/>
+        <circle r="8" fill="white"/>
+      </g>
+    </g>
+  </g>
+  <use href="#rail" x="344" y="150"/>
+
+  <!-- A solid arrow carries input. The dashed arrow returns the new picture. -->
+  <g transform="translate(399 189)">
+    <text x="70" y="-20" class="route accent">Left click</text>
+    <path d="M0 0h140m-10-10 10 10-10 10" stroke="#5baaff" fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <g class="motion brief" style="--scene:click">
+      <circle r="15" fill="#5baaff" opacity=".24"/><circle r="7" fill="white" stroke="#5baaff" stroke-width="3"/>
+    </g>
+    <path d="M0 61h140" stroke="#b9c9dd" stroke-width="2.5" stroke-dasharray="6 6"/>
+    <path d="M10 51 0 61l10 10" fill="none" stroke="#b9c9dd" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <g transform="translate(0 61)">
+      <g class="motion brief" style="--scene:screen">
+        <rect x="-21" y="-11" width="42" height="22" fill="#090c12" stroke="white" stroke-width="2" rx="3"/>
+        <use href="#photo" transform="translate(-19 -9.5) scale(.127)"/>
+      </g>
+    </g>
+    <text x="70" y="102" class="route">PC screen</text>
+  </g>
+
+  <use href="#monitor" x="562" y="91"/>
+  <g transform="translate(570 99)" clip-path="url(#display)">
+    <use href="#desktop"/>
+    <use class="motion" style="--scene:pcPhoto" href="#window"/>
+    <g transform="translate(205 195)">
+      <circle class="motion brief" style="--scene:ripple" r="16" fill="#5baaff" fill-opacity=".36" stroke="white" stroke-width="2"/>
+      <use class="motion" style="--scene:remotePointer" href="#cursor"/>
+    </g>
+  </g>
+
+  <g transform="translate(36 378)">
+    <rect width="888" height="4" rx="2" fill="#303947"/>
+    <rect width="888" height="4" rx="2" class="motion time accent" style="--scene:elapsed"/>
+    <rect x="182.48" width="8" height="4" fill="#090c12"/>
+    <rect x="431.12" width="8" height="4" fill="#090c12"/>
+    <rect x="564.32" width="8" height="4" fill="#090c12"/>
+    <rect x="706.4" width="8" height="4" fill="#090c12"/>
+  </g>
+  <g class="caption" transform="translate(480 421)">
+    <text class="motion brief" style="--scene:part1">Slide to move the pointer to Photos.</text>
+    <text class="motion brief" style="--scene:part2">Tap once. AndroViewer sends a left click.</text>
+    <text class="motion brief" style="--scene:part3">The PC opens Photos.</text>
+    <text class="motion brief" style="--scene:part4">UltraViewer sends the new picture back.</text>
+    <text class="motion brief" style="--scene:part5">The photo appears on your phone.</text>
+    <text class="motion" style="--scene:hide">A tap opens Photos on the PC. You see it on your phone.</text>
+  </g>
+</svg>

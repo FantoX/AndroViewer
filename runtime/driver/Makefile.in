@@ -1,0 +1,9 @@
+MODULE    = wineandroviewer.drv
+UNIXLIB   = wineandroviewer.so
+IMPORTS   = uuid user32
+DELAYIMPORTS = oleaut32
+UNIX_LIBS = -lwin32u $(PTHREAD_LIBS)
+
+SOURCES = \
+	dllmain.c \
+	driver.c

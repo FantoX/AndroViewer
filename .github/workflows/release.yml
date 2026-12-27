@@ -1,0 +1,115 @@
+# Every push to main becomes a release with an APK that phones can install.
+# It needs two repository secrets, see "Releases" in the README: SIGNING_KEY and SIGNING_PASSWORD.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.facts.outputs.version }}
+      runtime: ${{ steps.facts.outputs.runtime }}
+      ready: ${{ steps.facts.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check the signing key
+        env:
+          KEY: ${{ secrets.SIGNING_KEY }}
+          PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          if [ -z "$KEY" ] || [ -z "$PASSWORD" ]; then
+            echo "::error::Add the secrets SIGNING_KEY and SIGNING_PASSWORD under Settings, Secrets and variables, Actions. Then run this again."
+            exit 1
+          fi
+      - name: Choose the version and the runtime
+        id: facts
+        run: |
+          base=$(sed -n 's/.*versionName="\([0-9]*\.[0-9]*\).*/\1/p' app/AndroidManifest.xml)
+          runtime=runtime-$(git ls-files -s runtime ':!runtime/README.md' | sha256sum | cut -c1-12)
+          if gh release view "$runtime" > /dev/null 2>&1; then ready=true; else ready=false; fi
+          printf '%s\n' "version=$base.$GITHUB_RUN_NUMBER" "runtime=$runtime" "ready=$ready" | tee -a "$GITHUB_OUTPUT"
+
+  # Wine, Box64 and the C library. Built only when the runtime folder has changed, and then kept as a release of its own.
+  runtime:
+    needs: prepare
+    if: needs.prepare.outputs.ready == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.runtime }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build on Ubuntu 22.04
+        run: docker run --rm -v "$PWD:/repo" -v "$RUNNER_TEMP/work:/work" -e WORK=/work ubuntu:22.04 bash /repo/runtime/container.sh
+      - name: Keep the result and its source
+        run: |
+          tar -C .local -cf runtime.tar runtime/libbox64.so runtime/libwineserver.so runtime/runtime.tar.zst third_party
+          cat > notes.md <<X
+          Wine, Box64 and the GNU C Library as AndroViewer uses them. The app already contains all of this, so you don't need these files to use it.
+
+          \`runtime.tar\` is the build, \`source.tar.zst\` the source of its LGPL parts with our changes. [runtime/build.sh](https://github.com/$GH_REPO/blob/$GITHUB_SHA/runtime/build.sh) turns one into the other.
+          X
+          gh release create "$TAG" runtime.tar .local/runtime/source.tar.zst --prerelease --target "$GITHUB_SHA" --title "Runtime ${TAG#runtime-}" --notes-file notes.md \
+            || gh release view "$TAG"   # another run was faster
+
+  app:
+    needs: [prepare, runtime]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.runtime.result) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      RUNTIME: ${{ needs.prepare.outputs.runtime }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Get the runtime
+        run: |
+          mkdir -p .local
+          gh release download "$RUNTIME" --pattern runtime.tar --output - | tar -xf - -C .local
+      - name: Get the Android tools
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006" > /dev/null
+      - name: Build the APK
+        env:
+          KEY: ${{ secrets.SIGNING_KEY }}
+          PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          mkdir -p .local/signing
+          base64 -d <<< "$KEY" > .local/signing/app.jks
+          printf %s "$PASSWORD" > .local/signing/password.txt
+          bash app/build.sh
+          rm -r .local/signing
+      - name: Publish the release
+        run: |
+          {
+            echo "**[Download AndroViewer.apk](https://github.com/$GH_REPO/releases/download/v$VERSION/AndroViewer.apk)**"
+            echo
+            echo "One file for every phone with a 64-bit ARM processor and Android 8 or newer. It installs over an older version and keeps your settings."
+            echo
+            echo "### Changes"
+            jq -r '.commits[]?.message | split("\n")[0] | "- " + .' "$GITHUB_EVENT_PATH" | grep . || echo "- Built again"
+            echo
+            echo "SHA-256 \`$(sha256sum .local/AndroViewer.apk | cut -d' ' -f1)\`. Source of the LGPL parts: [$RUNTIME](https://github.com/$GH_REPO/releases/tag/$RUNTIME)."
+          } > notes.md
+          newest=$(gh release list --exclude-pre-releases --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // "v0"')
+          latest=$([ "$(printf '%s\n' "$newest" "v$VERSION" | sort -V | tail -n 1)" = "v$VERSION" ] && echo true || echo false)
+          gh release create "v$VERSION" .local/AndroViewer.apk --target "$GITHUB_SHA" --title "AndroViewer $VERSION" --notes-file notes.md --latest="$latest"

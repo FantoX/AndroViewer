@@ -1,0 +1,2865 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9eb7f3c..26597f1 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1681,3 +1681,6 @@ endif()
+ INCLUDE(CPack)
+ 
+ add_subdirectory(tests)
++
++# GTK wrappers, never used here: optimizing this file takes many minutes
++set_source_files_properties("${BOX64_ROOT}/src/tools/gtkclass.c" PROPERTIES COMPILE_OPTIONS "-O0")
+diff --git a/src/box64context.c b/src/box64context.c
+index e6ad8f0..ba839c3 100644
+--- a/src/box64context.c
++++ b/src/box64context.c
+@@ -84,7 +84,7 @@ void relockMutex(int locks)
+     relockCustommemMutex(locks);
+     #define GO(A, B)                    \
+         if(locks&(1<<B))                \
+-            mutex_trylock(&A);          \
++            pthread_mutex_trylock(&A);  \
+ 
+     GO(my_context->mutex_trace, 7)
+     GO(my_context->mutex_dyndump, 8)
+diff --git a/src/core.c b/src/core.c
+index c33c384..0c8ad2c 100644
+--- a/src/core.c
++++ b/src/core.c
+@@ -51,6 +51,7 @@
+ #include "freq.h"
+ #include "hostext.h"
+ #include "sysinfo.h"
++#include "guest_exec.h"
+ 
+ box64context_t *my_context = NULL;
+ extern box64env_t box64env;
+diff --git a/src/custommem.c b/src/custommem.c
+index d051998..77b2c0c 100644
+--- a/src/custommem.c
++++ b/src/custommem.c
+@@ -24,6 +24,7 @@
+ #include "rbtree.h"
+ #include "mysignal.h"
+ #include "mypthread.h"
++#include "guest_exec.h"
+ #ifdef DYNAREC
+ #include "dynablock.h"
+ #include "dynarec/dynablock_private.h"
+@@ -117,6 +118,38 @@ static int last_block_index_map64 = -1;
+ static int last_block_index_map128 = -1;
+ static int last_block_index_list = -1;
+ 
++// The areas with translated blocks. Signal handlers read this without a lock while another thread may be adding an area,
++// which a tree cannot stand: here an entry is complete before it can be seen, and stays where it is
++#define DYN_AREAS 1024
++static struct {
++    uintptr_t   start;
++    uintptr_t   end;    // 0 = free
++} dyn_areas[DYN_AREAS];
++static int n_dyn_areas = 0;
++
++static void add_dyn_area(void* start, size_t size)
++{
++    int i = 0;
++    while(i<n_dyn_areas && dyn_areas[i].end) ++i;
++    if(i==DYN_AREAS) return;
++    dyn_areas[i].start = (uintptr_t)start;
++    __atomic_store_n(&dyn_areas[i].end, (uintptr_t)start+size, __ATOMIC_RELEASE);
++    if(i==n_dyn_areas) __atomic_store_n(&n_dyn_areas, i+1, __ATOMIC_RELEASE);
++}
++static void del_dyn_area(void* start)
++{
++    for(int i=0; i<n_dyn_areas; ++i)
++        if(dyn_areas[i].start==(uintptr_t)start) __atomic_store_n(&dyn_areas[i].end, 0, __ATOMIC_RELEASE);
++}
++static blocklist_t* find_dyn_area(uintptr_t addr)
++{
++    int n = __atomic_load_n(&n_dyn_areas, __ATOMIC_ACQUIRE);
++    for(int i=0; i<n; ++i)
++        if(addr<__atomic_load_n(&dyn_areas[i].end, __ATOMIC_ACQUIRE) && addr>=dyn_areas[i].start)
++            return (blocklist_t*)dyn_areas[i].start;
++    return (n==DYN_AREAS)?(blocklist_t*)rb_get_64(rbt_dynmem, addr):NULL;
++}
++
+ typedef union mark_s {
+     struct {
+         unsigned int    offs:31;
+@@ -245,20 +278,21 @@ static void* allocBlock(void* block, blockmark_t* sub, size_t size, void** pstar
+     blockmark_t *n = NEXT_BLOCK(s);
+ 
+     size+=sizeof(blockmark_t); // count current blockmark
+-    s->next.fill = 1;
+     // check if a new mark is worth it
+     if(SIZE_BLOCK(s->next)>size+2*sizeof(blockmark_t)+THRESHOLD) {
+-        // create a new mark
+-        size_t old_offs = s->next.offs;
+-        s->next.offs = size;
+-        blockmark_t *m = NEXT_BLOCK(s);
+-        m->prev.x32 = s->next.x32;
++        // create a new mark. It has to be complete before the chain leads to it,
++        // because the signal handler of another thread may be following the chain right now
++        mark_t used = {.offs = size, .fill = 1};
++        blockmark_t *m = (blockmark_t*)((uintptr_t)s + size);
++        m->prev.x32 = used.x32;
+         m->next.fill = 0;
+-        m->next.offs = old_offs - size;
++        m->next.offs = s->next.offs - size;
+         n->prev.x32 = m->next.x32;
++        __atomic_store_n(&s->next.x32, used.x32, __ATOMIC_RELEASE);
+         n = m;
+     } else {
+         // just fill the blok
++        s->next.fill = 1;
+         n->prev.fill = 1;
+     }
+ 
+@@ -1560,6 +1594,7 @@ int MmaplistAddBlock_internal(mmaplist_t* list, void* map, void* orig, size_t si
+     }
+     // add new block to rbtt_dynmem
+     rb_set_64(rbt_dynmem, (uintptr_t)map, (uintptr_t)map+size, (uintptr_t)list->chunks[i]);
++    add_dyn_area(map, size);
+ 
+     return 0;
+ }
+@@ -1622,6 +1657,7 @@ void DelMmaplist(mmaplist_t* list)
+             cleanDBFromAddressRange((uintptr_t)list->chunks[i]->block, list->chunks[i]->size, 1);
+             DeferFreeDynablockClearRange(list->chunks[i]->block, list->chunks[i]->size);
+             rb_unset(rbt_dynmem, (uintptr_t)list->chunks[i]->block, (uintptr_t)list->chunks[i]->block+list->chunks[i]->size);
++            del_dyn_area(list->chunks[i]);
+             // the blocklist_t "chunk" structure is port of the memory map, so grab info before freing the memory
+             // also need to include back the blocklist_t that is excluded from the blocklist tracking
+             void* addr = list->chunks[i]->block - sizeof(blocklist_t);
+@@ -1640,22 +1676,25 @@ void DelMmaplist(mmaplist_t* list)
+     box_free(list);
+ }
+ 
++// Used by signal handlers, without a lock, while another thread may be adding blocks
+ dynablock_t* FindDynablockFromNativeAddress(void* p)
+ {
+     if(!p)
+         return NULL;
+-    
++
+     uintptr_t addr = (uintptr_t)p;
+ 
+-    blocklist_t* bl = (blocklist_t*)rb_get_64(rbt_dynmem, addr);
++    blocklist_t* bl = find_dyn_area(addr);
+     if(bl) {
+         // browse the map allocation as a fallback
+         blockmark_t* sub = (blockmark_t*)bl->block;
+         while((uintptr_t)sub<addr) {
+-            blockmark_t* n = NEXT_BLOCK(sub);
++            mark_t next = {.x32 = __atomic_load_n(&sub->next.x32, __ATOMIC_ACQUIRE)};
++            if(!next.offs) return NULL; // the end
++            blockmark_t* n = (blockmark_t*)((uintptr_t)sub + next.offs);
+             if((uintptr_t)n>addr) {
+                 // found it!
+-                if(!sub->next.fill) return NULL; // empty space?
++                if(!next.fill) return NULL; // empty space?
+                 // self is the field of a block
+                 dynablock_t** ret = (dynablock_t**)((uintptr_t)sub+sizeof(blockmark_t));
+                 return *ret;
+@@ -1835,6 +1874,7 @@ uintptr_t AllocDynarecMap(uintptr_t x64_addr, size_t size, int is_new)
+     list->chunks[i]->maxfree = getMaxFreeBlock(list->chunks[i]->block, list->chunks[i]->size, list->chunks[i]->first);
+     if(list->chunks[i]->maxfree)
+         list->chunks[i]->first = getNextFreeBlock(m);
++    add_dyn_area(list->chunks[i], allocsize+sizeof(blocklist_t));
+     //rb_set_64(list->chunks[i].tree, (uintptr_t)ret, (uintptr_t)ret+size, (uintptr_t)ret);
+     return (uintptr_t)ret;
+ }
+@@ -2970,7 +3010,7 @@ void relockCustommemMutex(int locks)
+ {
+     #define GO(A, B)                    \
+         if(locks&(1<<B))                \
+-            mutex_trylock(&A);          \
++            pthread_mutex_trylock(&A);  \
+ 
+     GO(mutex_blocks, 0)
+     GO(mutex_prot, 1) // See also signals.c
+@@ -3240,6 +3280,10 @@ void addLockAddress(uintptr_t addr)
+ // return 1 is the address is used as a LOCK, 0 else
+ int isLockAddress(uintptr_t addr)
+ {
++    #ifdef ARM64
++    if(BOX64ENV(dynarec_strongmem)>=5)
++        return 0;   // all loads and stores are ordered, these need nothing more
++    #endif
+     khint_t k = kh_get(lockaddress, lockaddress, addr);
+     return (k==kh_end(lockaddress))?0:1;
+ }
+diff --git a/src/dynarec/arm64/arm64_epilog.S b/src/dynarec/arm64/arm64_epilog.S
+index 685a3e7..a9c5424 100644
+--- a/src/dynarec/arm64/arm64_epilog.S
++++ b/src/dynarec/arm64/arm64_epilog.S
+@@ -7,6 +7,7 @@
+ .align 4
+ 
+ .global arm64_epilog
++.global arm64_epilog_saved
+ arm64_epilog:
+     //update register -> emu
+     stp     x10, x11, [x0, (8 *  0)]
+@@ -18,6 +19,7 @@ arm64_epilog:
+     stp     x22, x23, [x0, (8 * 12)]
+     stp     x24, x25, [x0, (8 * 14)]
+     stp     x26, x27, [x0, (8 * 16)] // put back reg value in emu, including EIP (so x27 must be EIP now)
++arm64_epilog_saved:
+     //restore all used register
+ #ifdef _WIN32
+     ldr     x18, [x0, 3104]
+diff --git a/src/dynarec/arm64/arm64_lock.S b/src/dynarec/arm64/arm64_lock.S
+index 307166f..021c620 100644
+--- a/src/dynarec/arm64/arm64_lock.S
++++ b/src/dynarec/arm64/arm64_lock.S
+@@ -54,41 +54,89 @@ arm64_lock_write_b:
+ arm64_lock_read_h:
+     dmb     ish
+     // address is x0, return is x0
++    tst     x0, #1
++    bne     1f
+     ldaxrh  w0, [x0]
+     ret
++1:
++    // exclusive access needs an aligned address, so only the first byte gets it
++    ldaxrb  w1, [x0]
++    ldrh    w0, [x0]
++    ret
+ 
+ arm64_lock_write_h:
+     // address is x0, value is x1, return is x0
+     mov     x2, x0
++    tst     x0, #1
++    bne     1f
+     stlxrh  w0, w1, [x2]
+     dmb     ish
+     ret
++1:
++    stlxrb  w0, w1, [x2]
++    cbnz    w0, 2f
++    strh    w1, [x2]
++2:
++    dmb     ish
++    ret
+ 
+ arm64_lock_read_d:
+     dmb     ish
+     // address is x0, return is x0
++    tst     x0, #3
++    bne     1f
+     ldaxr    w0, [x0]
+     ret
++1:
++    // exclusive access needs an aligned address, so only the first byte gets it
++    ldaxrb  w1, [x0]
++    ldr     w0, [x0]
++    ret
+ 
+ arm64_lock_write_d:
+     // address is x0, value is w1, return is x0
+     mov     x2, x0
++    tst     x0, #3
++    bne     1f
+     stlxr   w0, w1, [x2]
+     dmb     ish
+     ret
++1:
++    stlxrb  w0, w1, [x2]
++    cbnz    w0, 2f
++    str     w1, [x2]
++2:
++    dmb     ish
++    ret
+ 
+ arm64_lock_read_dd:
+     dmb     ish
+     // address is x0, return is x0
++    tst     x0, #7
++    bne     1f
+     ldaxr   x0, [x0]
+     ret
++1:
++    // exclusive access needs an aligned address, so only the first byte gets it
++    ldaxrb  w1, [x0]
++    ldr     x0, [x0]
++    ret
+ 
+ arm64_lock_write_dd:
+     // address is x0, value is x1, return is x0
+     mov     x2, x0
++    tst     x0, #7
++    bne     1f
+     stlxr   w0, x1, [x2]
+     dmb     ish
+     ret
++1:
++    stlxrb  w0, w1, [x2]
++    cbnz    w0, 2f
++    str     x1, [x2]
++2:
++    dmb     ish
++    ret
+ 
+ arm64_lock_read_dq:
+     dmb     ish
+@@ -471,4 +519,7 @@ arm64_x31_hash:
+     subs    w1, w1, #1
+     bne     4b
+ 5:
+-    ret
+\ No newline at end of file
++    ret
++
++.global arm64_hash_end
++arm64_hash_end:
+diff --git a/src/dynarec/arm64/arm64_next.S b/src/dynarec/arm64/arm64_next.S
+index e946ed4..9ad1fcb 100644
+--- a/src/dynarec/arm64/arm64_next.S
++++ b/src/dynarec/arm64/arm64_next.S
+@@ -8,12 +8,25 @@
+ .extern LinkNextInvalid
+ 
+ .global arm64_next
++.global arm64_next_saved
+ .global arm64_next_invalid
++.global arm64_next_invalid_saved
+ 
+     .8byte  0   // NULL pointer before arm64_next, for getDB
+ arm64_next:
+     // emu is r0
+     // IP address is r1
++    // everything goes to emu before anything else happens: a signal that comes later finds it there
++    stp     x10, x11, [x0, (8 *  0)]
++    stp     x12, x13, [x0, (8 *  2)]
++    stp     x14, x15, [x0, (8 *  4)]
++    stp     x16, x17, [x0, (8 *  6)]
++    stp     x18, x19, [x0, (8 *  8)]
++    stp     x20, x21, [x0, (8 * 10)]
++    stp     x22, x23, [x0, (8 * 12)]
++    stp     x24, x25, [x0, (8 * 14)]
++    stp     x26, x27, [x0, (8 * 16)]
++arm64_next_saved:
+     sub     sp,  sp,  (8 * 12)
+     stp     x0,  x1,  [sp, (8 *  0)]
+     stp     x10, x11, [sp, (8 *  2)]
+@@ -47,6 +60,17 @@ arm64_next:
+ arm64_next_invalid:
+     // emu is r0
+     // IP address is r1
++    // everything goes to emu before anything else happens: a signal that comes later finds it there
++    stp     x10, x11, [x0, (8 *  0)]
++    stp     x12, x13, [x0, (8 *  2)]
++    stp     x14, x15, [x0, (8 *  4)]
++    stp     x16, x17, [x0, (8 *  6)]
++    stp     x18, x19, [x0, (8 *  8)]
++    stp     x20, x21, [x0, (8 * 10)]
++    stp     x22, x23, [x0, (8 * 12)]
++    stp     x24, x25, [x0, (8 * 14)]
++    stp     x26, x27, [x0, (8 * 16)]
++arm64_next_invalid_saved:
+     sub     sp,  sp,  (8 * 12)
+     stp     x0,  x1,  [sp, (8 *  0)]
+     stp     x10, x11, [sp, (8 *  2)]
+diff --git a/src/dynarec/arm64/dynarec_arm64_00.c b/src/dynarec/arm64/dynarec_arm64_00.c
+index ff29f06..4264e41 100644
+--- a/src/dynarec/arm64/dynarec_arm64_00.c
++++ b/src/dynarec/arm64/dynarec_arm64_00.c
+@@ -2986,7 +2986,8 @@ uintptr_t dynarec64_00(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
+                         // return value will be on the stack, so the stack depth needs to be updated
+                         x87_purgecache(dyn, ninst, 0, x3, x1, x4);
+                     if ((BOX64ENV(log)<2 && !BOX64ENV(rolling_log) && !BOX64ENV(dynarec_test)) && tmp) {
+-                        //GETIP(ip+3+8+8); // read the 0xCC
++                        GETIP(ip+1+2+8+8);    // where it goes on after the call
++                        STORE_XEMU_CALL(xRIP);
+                         call_n(dyn, ninst, (void*)(addr+8), tmp);
+                         SMWRITE2();
+                         addr+=8+8;
+@@ -3071,6 +3072,7 @@ uintptr_t dynarec64_00(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
+             } else if (u8==0x80) {
+                 INST_NAME("32bits SYSCALL");
+                 NOTEST(x1);
++                BARRIER(BARRIER_FLOAT);
+                 SMEND();
+                 GETIP(addr);
+                 STORE_XEMU_CALL(xRIP);
+@@ -3844,7 +3846,8 @@ uintptr_t dynarec64_00(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
+                     // return value will be on the stack, so the stack depth needs to be updated
+                         x87_purgecache(dyn, ninst, 0, x3, x1, x4);
+                     if ((BOX64ENV(log)<2 && !BOX64ENV(rolling_log)) && dyn->insts[ninst].natcall && tmp) {
+-                        //GETIP(ip+3+8+8); // read the 0xCC
++                        GETIP_(dyn->insts[ninst].natcall+2+8+8);    // the ret of the bridge
++                        STORE_XEMU_CALL(xRIP);
+                         call_n(dyn, ninst, (void*)(dyn->insts[ninst].natcall+2+8), tmp);
+                         SMWRITE2();
+                         POP1(xRIP);   // pop the return address
+diff --git a/src/dynarec/arm64/dynarec_arm64_0f.c b/src/dynarec/arm64/dynarec_arm64_0f.c
+index 9599860..f2abb7a 100644
+--- a/src/dynarec/arm64/dynarec_arm64_0f.c
++++ b/src/dynarec/arm64/dynarec_arm64_0f.c
+@@ -161,6 +161,7 @@ uintptr_t dynarec64_0F(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
+         case 0x05:
+             INST_NAME("SYSCALL");
+             NOTEST(x1);
++            BARRIER(BARRIER_FLOAT);
+             SMEND();
+             GETIP(addr);
+             STORE_XEMU_CALL(xRIP);
+diff --git a/src/dynarec/arm64/dynarec_arm64_660f.c b/src/dynarec/arm64/dynarec_arm64_660f.c
+index 2891aaa..0c950fd 100644
+--- a/src/dynarec/arm64/dynarec_arm64_660f.c
++++ b/src/dynarec/arm64/dynarec_arm64_660f.c
+@@ -45,7 +45,7 @@ uintptr_t dynarec64_660F(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int n
+     MAYUSE(eb1);
+     MAYUSE(eb2);
+     MAYUSE(j64);
+-    #if STEP > 1
++    #if STEP > 0
+     static const int8_t round_round[] = { 0, 2, 1, 3};
+     #endif
+ 
+@@ -1317,6 +1317,8 @@ uintptr_t dynarec64_660F(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int n
+                         ed = (nextop&7)+(rex.b<<3);
+                         if(ed>7)
+                             sse_reflect_reg(dyn, ninst, ed);
++                        else
++                            dyn->n.xmm_used |= 1<<ed;
+                         ADDx_U12(x1, xEmu, offsetof(x64emu_t, xmm[ed]));
+                     } else {
+                         addr = geted(dyn, addr, ninst, nextop, &ed, x1, &fixedaddress, NULL, 0, 0, rex, NULL, 0, 1);
+@@ -1481,11 +1483,15 @@ uintptr_t dynarec64_660F(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int n
+                         SETFLAGS(X_ALL, SF_SET_DF);
+                         if(gd>7)    // no need to reflect cache as xmm0-xmm7 will be saved before the function call anyway
+                             sse_reflect_reg(dyn, ninst, gd);
++                        else
++                            dyn->n.xmm_used |= 1<<gd;
+                         ADDx_U12(x3, xEmu, offsetof(x64emu_t, xmm[gd]));
+                         if(MODREG) {
+                             ed = (nextop&7)+(rex.b<<3);
+                             if(ed>7)
+                                 sse_reflect_reg(dyn, ninst, ed);
++                            else
++                                dyn->n.xmm_used |= 1<<ed;
+                             ADDx_U12(x1, xEmu, offsetof(x64emu_t, xmm[ed]));
+                         } else {
+                             addr = geted(dyn, addr, ninst, nextop, &ed, x1, &fixedaddress, NULL, 0, 0, rex, NULL, 0, 1);
+@@ -1524,6 +1530,8 @@ uintptr_t dynarec64_660F(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int n
+                         ed = (nextop&7)+(rex.b<<3);
+                         if(ed>7)
+                             sse_reflect_reg(dyn, ninst, ed);
++                        else
++                            dyn->n.xmm_used |= 1<<ed;
+                         ADDx_U12(x1, xEmu, offsetof(x64emu_t, xmm[ed]));
+                     } else {
+                         addr = geted(dyn, addr, ninst, nextop, &ed, x1, &fixedaddress, NULL, 0, 0, rex, NULL, 0, 1);
+@@ -1573,11 +1581,15 @@ uintptr_t dynarec64_660F(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int n
+                     GETG;
+                     if(gd>7)
+                         sse_reflect_reg(dyn, ninst, gd);
++                    else
++                        dyn->n.xmm_used |= 1<<gd;
+                     ADDx_U12(x2, xEmu, offsetof(x64emu_t, xmm[gd]));
+                     if(MODREG) {
+                         ed = (nextop&7)+(rex.b<<3);
+                         if(ed>7)
+                             sse_reflect_reg(dyn, ninst, ed);
++                        else
++                            dyn->n.xmm_used |= 1<<ed;
+                         ADDx_U12(x1, xEmu, offsetof(x64emu_t, xmm[ed]));
+                     } else {
+                         addr = geted(dyn, addr, ninst, nextop, &ed, x1, &fixedaddress, NULL, 0, 0, rex, NULL, 0, 1);
+diff --git a/src/dynarec/arm64/dynarec_arm64_arch.c b/src/dynarec/arm64/dynarec_arm64_arch.c
+index 54641e5..3c4064b 100644
+--- a/src/dynarec/arm64/dynarec_arm64_arch.c
++++ b/src/dynarec/arm64/dynarec_arm64_arch.c
+@@ -40,6 +40,7 @@ typedef struct arch_x87_s
+ {
+     int8_t delta;        //up to +/-7
+     uint8_t x87;        // 1bit is STx present
++    uint16_t tags;      // STx that got freed
+     uint16_t x87_type;  // 2bits per STx type
+     uint32_t x87_pos;   //4bits per STx position (well, 3 would be enough)
+ } arch_x87_t;
+@@ -83,85 +84,80 @@ typedef struct arch_build_s
+ 
+ static arch_build_t static_build[MAX_INSTS+2] = {0};
+ 
+-static int arch_build(dynarec_arm_t* dyn, int ninst, arch_build_t* arch, int noarch)
++// Called in pass 2, when dyn->n, dyn->f and dyn->ymm_zero are exactly what the code of this instruction starts with
++void arch_entry(dynarec_arm_t* dyn, int ninst)
+ {
++    if(ninst>=MAX_INSTS) return;
++    arch_build_t* arch = static_build + ninst;
+     memset(arch, 0, sizeof(arch_build_t));
++    int noarch = BOX64ENV(dynarec_noarch);
++    if(noarch>1) return;
+     // flags
+-    if(((dyn->insts[ninst].f_entry!=status_none && dyn->insts[ninst].f_entry!=status_none_pending)) || dyn->insts[ninst].need_nat_flags || dyn->insts[ninst].before_nat_flags) {
++    uint8_t flags = dyn->insts[ninst].nat_flags_in;
++    if((dyn->f!=status_none && dyn->f!=status_none_pending) || flags) {
+         arch->flags = 1;
+-        arch->flags_.defered = (dyn->insts[ninst].f_entry!=status_none && dyn->insts[ninst].f_entry!=status_none_pending);
+-        uint8_t flags = dyn->insts[ninst].need_nat_flags | dyn->insts[ninst].before_nat_flags;
+-        arch->flags_.vf = flags&NF_VF;
+-        arch->flags_.nf = flags&NF_SF;
+-        arch->flags_.eq = flags&NF_EQ;
+-        arch->flags_.cf = flags&NF_CF;
++        arch->flags_.defered = (dyn->f!=status_none && dyn->f!=status_none_pending);
++        arch->flags_.vf = !!(flags&NF_VF);
++        arch->flags_.nf = !!(flags&NF_SF);
++        arch->flags_.eq = !!(flags&NF_EQ);
++        arch->flags_.cf = !!(flags&NF_CF);
+         if(arch->flags_.cf)
+-            arch->flags_.inv_cf = !dyn->insts[ninst].normal_carry;
+-        arch->flags_.pf_v = flags&NF_PF_V;
++            arch->flags_.inv_cf = !dyn->insts[ninst].normal_carry_in;
++        arch->flags_.pf_v = !!(flags&NF_PF_V);
+     }
+-    // opcode can handle unaligned
+-    arch->unaligned = dyn->insts[ninst].unaligned;
+-    if(!noarch) {
+-        // got through all naoncache to gather regs assignments
+-        if(dyn->use_x87 || dyn->use_mmx || dyn->use_xmm || dyn->use_ymm) {
+-            int idx;
+-            for(int i=0; i<32; ++i)
+-                if(dyn->insts[ninst].n.neoncache[i].v)
+-                    switch(dyn->insts[ninst].n.neoncache[i].t) {
+-                        case NEON_CACHE_XMMW:
+-                            arch->sse = 1;
+-                            arch->sse_.sse |= 1<<dyn->insts[ninst].n.neoncache[i].n;
+-                            break;
+-                        case NEON_CACHE_MM:
+-                            arch->mmx = 1;
+-                            arch->mmx_.mmx |= 1<<dyn->insts[ninst].n.neoncache[i].n;
+-                            break;
+-                        case NEON_CACHE_YMMW:
+-                            arch->ymm = 1;
+-                            arch->ymm_.ymm |= 1<<dyn->insts[ninst].n.neoncache[i].n;
+-                            idx = i;
+-                            if(idx>=EMM0 && idx<=EMM0+8)
+-                                idx-=EMM0;
+-                            else
+-                                idx-=SCRATCH0-8;
+-                            arch->ymm_.ymm_pos |= idx<<(dyn->insts[ninst].n.neoncache[i].n*4);
+-                            break;
+-                        case NEON_CACHE_ST_D:
+-                            arch->x87 = 1;
+-                            arch->x87_.x87 |= 1<<dyn->insts[ninst].n.neoncache[i].n;
+-                            arch->x87_.x87_pos = (i-EMM0)<<(dyn->insts[ninst].n.neoncache[i].n*4);
+-                            arch->x87_.x87_type = (X87_ST_D)<<(dyn->insts[ninst].n.neoncache[i].n*2);
+-                            break;
+-                        case NEON_CACHE_ST_F:
+-                            arch->x87 = 1;
+-                            arch->x87_.x87 |= 1<<dyn->insts[ninst].n.neoncache[i].n;
+-                            arch->x87_.x87_pos = (i-EMM0)<<(dyn->insts[ninst].n.neoncache[i].n*4);
+-                            arch->x87_.x87_type = (X87_ST_F)<<(dyn->insts[ninst].n.neoncache[i].n*2);
+-                            break;
+-                        case NEON_CACHE_ST_I64:
+-                            arch->x87 = 1;
+-                            arch->x87_.x87 |= 1<<dyn->insts[ninst].n.neoncache[i].n;
+-                            arch->x87_.x87_pos = (i-EMM0)<<(dyn->insts[ninst].n.neoncache[i].n*4);
+-                            arch->x87_.x87_type = (X87_ST_I64)<<(dyn->insts[ninst].n.neoncache[i].n*2);
+-                            break;
+-                        case NEON_CACHE_XMMR:
+-                        case NEON_CACHE_YMMR:
+-                        default:
+-                            // doing nothing, it's just a value read in memory
+-                            break;
+-                    }
+-        }
+-        // ymm0
+-        if(dyn->use_ymm && dyn->insts[ninst].ymm0_out) {
+-            arch->ymm = 1;
+-            arch->ymm_.ymm0 = dyn->insts[ninst].ymm0_out;
+-        }
+-        // x87 top
+-        if((dyn->use_x87 || dyn->insts[ninst].x87_used) && dyn->insts[ninst].n.x87stack) {
++    if(noarch) return;
++    // go through all neoncache to gather regs assignments
++    for(int i=0; i<32; ++i) {
++        int n = dyn->n.neoncache[i].n;
++        int st = -1;
++        if(dyn->n.neoncache[i].v)
++            switch(dyn->n.neoncache[i].t) {
++                case NEON_CACHE_XMMR:   // same as in memory here, but a jump back to here can bring it changed (see neoncacheUnwind)
++                case NEON_CACHE_XMMW:
++                    arch->sse = 1;
++                    arch->sse_.sse |= 1<<n;
++                    break;
++                case NEON_CACHE_MM:
++                    arch->mmx = 1;
++                    arch->mmx_.mmx |= 1<<n;
++                    break;
++                case NEON_CACHE_YMMR:
++                case NEON_CACHE_YMMW:
++                    arch->ymm = 1;
++                    arch->ymm_.ymm |= 1<<n;
++                    arch->ymm_.ymm_pos |= (uint64_t)((i>=EMM0 && i<EMM0+8)?(i-EMM0):(i-SCRATCH0+8))<<(n*4);
++                    break;
++                case NEON_CACHE_ST_D: st = X87_ST_D; break;
++                case NEON_CACHE_ST_F: st = X87_ST_F; break;
++                case NEON_CACHE_ST_I64: st = X87_ST_I64; break;
++                default:
++                    break;
++            }
++        if(st!=-1 && n<8) {
+             arch->x87 = 1;
+-            arch->x87_.delta = dyn->insts[ninst].n.x87stack;
++            arch->x87_.x87 |= 1<<n;
++            arch->x87_.x87_pos |= (uint32_t)(i-EMM0)<<(n*4);
++            arch->x87_.x87_type |= st<<(n*2);
+         }
+     }
++    // ymm0
++    if(dyn->ymm_zero) {
++        arch->ymm = 1;
++        arch->ymm_.ymm0 = dyn->ymm_zero;
++    }
++    // x87 top
++    if(dyn->n.x87stack || dyn->n.tags) {
++        arch->x87 = 1;
++        arch->x87_.delta = dyn->n.x87stack;
++        arch->x87_.tags = dyn->n.tags;
++    }
++}
++
++static int arch_built(dynarec_arm_t* dyn, int ninst)
++{
++    arch_build_t* arch = static_build + ninst;
++    // opcode can handle unaligned
++    arch->unaligned = dyn->insts[ninst].unaligned;
+     return arch->flags + arch->x87 + arch->mmx + arch->sse + arch->ymm + arch->unaligned;
+ }
+ 
+@@ -195,7 +191,7 @@ size_t get_size_arch(dynarec_arm_t* dyn)
+     if(!dyn->size) return 0;
+     for(int i=0; i<dyn->size; ++i) {
+         arch_build_t* build = static_build+i;
+-        last = arch_build(dyn, i, build, noarch);
++        last = arch_built(dyn, i);
+         if(i && (!memcmp(build, previous, sizeof(arch_build_t))) && (seq<((1<<10)-1))) {
+             // same sequence, increment
+             ++seq;
+@@ -267,35 +263,39 @@ void* populate_arch(dynarec_arm_t* dyn, void* p, size_t tot_sz)
+ // NZCV V
+ #define NZCV_V      28
+ 
++// the state at the start of an instruction
++static arch_arch_t* arch_at(dynablock_t* db, int ninst)
++{
++    arch_arch_t* arch = db->arch;
++    arch_arch_t* next = arch;
++    int i = -1;
++    while(i<ninst) {
++        arch = next;
++        i += 1+arch->seq;
++        next = (arch_arch_t*)((uintptr_t)next + sizeof_arch(arch));
++    }
++    return arch;
++}
++
+ #ifndef _WIN32 // TODO: Implemented this for Win32
++// Completes emu, which has the general registers already, with what the code of a block keeps elsewhere
+ void adjust_arch(dynablock_t* db, x64emu_t* emu, ucontext_t* p, uintptr_t x64pc)
+ {
+-    if(!db->arch_size || !db->arch)
++    if(!db->arch_size || !db->arch) {
++        emu->df = d_none;   // nothing special anywhere in this block
+         return;
++    }
+     int ninst = getX64AddressInst(db, x64pc);
+     dynarec_log(LOG_INFO, "adjust_arch(...), db=%p, x64pc=%p, nints=%d", db, (void*)x64pc, ninst);
+-    if(ninst<0) {
+-    dynarec_log_prefix(0, LOG_INFO, "\n");
+-        return;
+-    }
+-    if(ninst==0) {
+-    dynarec_log_prefix(0, LOG_INFO, "\n");
++    if(ninst<0 || ninst>=db->isize) {
++        dynarec_log_prefix(0, LOG_INFO, "\n");
+         CHECK_FLAGS(emu);
+         return;
+     }
+-    // look for state at ninst-1
+-    arch_arch_t* arch = db->arch;
+-    arch_arch_t* next = arch;
++    arch_arch_t* arch = arch_at(db, ninst);
+     #define GO(A) arch_##A##_t* A = NULL;
+     SUPER()
+     #undef GO
+-    int i = 0;
+-    while(i<(ninst)) {  // this will look for ninst-1 state
+-        arch = next;
+-        dynarec_log_prefix(0, (i<(ninst-1))?LOG_DEBUG:LOG_INFO, "[ seq=%d%s%s%s%s%s ] ", arch->seq, arch->flags?" Flags":"", arch->x87?" x87":"", arch->mmx?" MMX":"", arch->sse?" SSE":"", arch->ymm?" YMM":"");
+-        i += 1+arch->seq;
+-        next = (arch_arch_t*)((uintptr_t)next + sizeof_arch(arch));
+-    }
+     int sz = sizeof(arch_arch_t);
+     #define GO(A)                                   \
+     if(arch->A) {                                   \
+@@ -304,12 +304,11 @@ void adjust_arch(dynablock_t* db, x64emu_t* emu, ucontext_t* p, uintptr_t x64pc)
+     }
+     SUPER()
+     #undef GO
++    if(flags && flags->defered)
++        CHECK_FLAGS(emu);
++    emu->df = d_none;   // the flags are in eflags now, even if the block did not get around to noting that
+     if(flags) {
+         dynarec_log_prefix(0, LOG_INFO, " flags[%s-%s%s%s%s] ", flags->defered?"defered":"", flags->nf?"S":"", flags->vf?"O":"", flags->eq?"Z":"", flags->cf?(flags->inv_cf?"C(inv)":"C"):"");
+-        if(flags->defered) {
+-            CHECK_FLAGS(emu);
+-            //return;
+-        }
+         if(flags->nf) {
+             CONDITIONAL_SET_FLAG(p->uc_mcontext.pstate&(1<<NZCV_N), F_SF);
+         }
+@@ -359,10 +358,10 @@ void adjust_arch(dynablock_t* db, x64emu_t* emu, ucontext_t* p, uintptr_t x64pc)
+         for(int i=0; i<16; ++i) {
+             if(fpsimd && (ymm->ymm>>i)&1) {
+                 int idx = (ymm->ymm_pos>>(i*4))&0xf;
+-                if(i>7) {
+-                    idx = SCRATCH0 + i - 8;
++                if(idx>7) {
++                    idx = SCRATCH0 + idx - 8;
+                 } else {
+-                    idx = EMM0 + i;
++                    idx = EMM0 + idx;
+                 }
+                 emu->ymm[i].u128 = fpsimd->vregs[idx];
+             }
+@@ -380,10 +379,19 @@ void adjust_arch(dynablock_t* db, x64emu_t* emu, ucontext_t* p, uintptr_t x64pc)
+     }
+     if(x87) {
+         dynarec_log_prefix(0, LOG_INFO, " x87[%x, pos=%x, type=%x (fpsimd=%p)] ", x87->x87, x87->x87_pos, x87->x87_type, fpsimd);
+-        emu->top -= x87->delta;
+-        for(int i=0; i<8; ++i) {
++        // same as x87_purgecache
++        int delta = x87->delta;
++        uint32_t tags = emu->fpu_tags&0xffff;
++        emu->fpu_stack += delta;
++        emu->top = (emu->top - delta)&7;
++        if(delta>0)
++            tags <<= delta*2;
++        else if(delta<0)
++            tags = (tags|0xffff0000)>>(-delta*2);
++        emu->fpu_tags = (tags|x87->tags)&0xffff;
++        for(int i=0; fpsimd && i<8; ++i) {
+             if(x87->x87&(1<<i)) {
+-                int idx = EMM0 + (x87->x87_pos>>(i*4))&0x0f;
++                int idx = EMM0 + ((x87->x87_pos>>(i*4))&0x0f);
+                 int t = (x87->x87_type>>(i*2))&0x3;
+                 switch (t) {
+                     case X87_ST_F:
+@@ -413,14 +421,8 @@ int arch_unaligned(dynablock_t* db, uintptr_t x64pc)
+     if(ninst<0) {
+         return 0;
+     }
++    if(ninst>=db->isize)
++        return 0;
+     // look for state at ninst
+-    arch_arch_t* arch = db->arch;
+-    arch_arch_t* next = arch;
+-    int i = -1;
+-    while(i<ninst) {
+-        arch = next;
+-        i += 1+arch->seq;
+-        next = (arch_arch_t*)((uintptr_t)next + sizeof_arch(arch));
+-    }
+-    return arch->unaligned;
++    return arch_at(db, ninst)->unaligned;
+ }
+diff --git a/src/dynarec/arm64/dynarec_arm64_arch.h b/src/dynarec/arm64/dynarec_arm64_arch.h
+index ccdd212..bb8dbe5 100644
+--- a/src/dynarec/arm64/dynarec_arm64_arch.h
++++ b/src/dynarec/arm64/dynarec_arm64_arch.h
+@@ -8,6 +8,10 @@
+ #include "box64cpu.h"
+ #include "dynarec_arm64_private.h"
+ 
++// a signal that has to wait for one of our functions ends in a trap with this number
++#define HELPER_TRAP 0xb0c6
++// note where the state of the x86 cpu is at the start of an instruction (while the last but one pass gets there)
++void arch_entry(dynarec_arm_t* dyn, int ninst);
+ // get size of arch specific info (can be 0)
+ size_t get_size_arch(dynarec_arm_t* dyn);
+ //populate the array
+diff --git a/src/dynarec/arm64/dynarec_arm64_avx_66_0f3a.c b/src/dynarec/arm64/dynarec_arm64_avx_66_0f3a.c
+index 0b6bc2a..fd73c3b 100644
+--- a/src/dynarec/arm64/dynarec_arm64_avx_66_0f3a.c
++++ b/src/dynarec/arm64/dynarec_arm64_avx_66_0f3a.c
+@@ -54,7 +54,7 @@ uintptr_t dynarec64_AVX_66_0F3A(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip
+     MAYUSE(s0);
+     MAYUSE(j64);
+     MAYUSE(cacheupd);
+-    #if STEP > 1
++    #if STEP > 0
+     static const int8_t round_round[] = { 0, 2, 1, 3};
+     #endif
+ 
+diff --git a/src/dynarec/arm64/dynarec_arm64_f0.c b/src/dynarec/arm64/dynarec_arm64_f0.c
+index 0921f3b..ed87c62 100644
+--- a/src/dynarec/arm64/dynarec_arm64_f0.c
++++ b/src/dynarec/arm64/dynarec_arm64_f0.c
+@@ -785,7 +785,7 @@ uintptr_t dynarec64_F0(dynarec_arm_t* dyn, uintptr_t addr, uintptr_t ip, int nin
+                                     }
+                                     B_MARK3_nocond;
+                                     MARKSEG;
+-                                    STLXRB(x4, x5, wback); //write back
++                                    STLXRB(x4, x2, wback); //write back
+                                     CBNZx_MARK2(x4);
+                                     MOVxw_REG(xRAX, x2);
+                                     MOVxw_REG(xRDX, x3);
+diff --git a/src/dynarec/arm64/dynarec_arm64_functions.c b/src/dynarec/arm64/dynarec_arm64_functions.c
+index 91d6c72..a75abdc 100644
+--- a/src/dynarec/arm64/dynarec_arm64_functions.c
++++ b/src/dynarec/arm64/dynarec_arm64_functions.c
+@@ -20,6 +20,8 @@
+ #include "dynarec_native.h"
+ #include "dynarec_arm64_private.h"
+ #include "dynarec_arm64_functions.h"
++#include "arm64_mapping.h"
++#include "dynablock.h"
+ #include "custommem.h"
+ #include "bridge.h"
+ #include "gdbjit.h"
+@@ -1317,6 +1319,9 @@ void updateUneeded(dynarec_arm_t* dyn)
+                 propagateXYMMUneeded(dyn, dyn->insts[ninst].pred[i], dyn->insts[ninst].n.xmm_unneeded, dyn->insts[ninst].n.ymm_unneeded);
+         }
+     }
++    // Not done any more: the jump back does not write a preloaded register to memory, but at the start of the loop the register counts as
++    // only read. A helper that is called before the next write (or a signal) then brings an old value back.
++    return;
+     // try to add some preload of XYMM on jump were it would make sense
+     for(int ninst=0; ninst<dyn->size; ++ninst)
+         if((ninst && dyn->insts[ninst].pred_sz>1) || (!ninst && dyn->insts[ninst].pred_sz)) {
+@@ -1602,3 +1607,176 @@ void addSSEPreload(dynarec_arm_t* dyn, int ninst, int i2, uint32_t preload)
+     dyn->insts[i2].n.xmm_unneeded |= preload&0xffff;
+     dyn->insts[i2].n.ymm_unneeded |= ymm_mask;
+ }
++
++/*
++    Order of an x86 processor (BOX64_DYNAREC_STRONGMEM=5)
++
++    There, loads happen in the order of the program, stores do so too, and no store happens before an earlier load. Only a load
++    can overtake an earlier store. That is what LDAPR and STLR do. They exist for general registers only, take an address without
++    offset, and it has to be aligned. So:
++    - geted gives an address without offset, and EMIT replaces the instruction (order_expand), with a NOP beside it
++    - at an unaligned address the instruction raises SIGBUS: it becomes a plain one and the NOP a barrier (order_unaligned)
++    - other accesses stay plain, and get a barrier where one of them and another access could change places
++    - the stack and the thread's own segment stay plain, as nobody else is looking. What is stored there is visible before
++      whatever tells another thread about it, because that is an ordered store
++    - an opcode with a LOCK prefix has its full barriers as with the other levels
++*/
++#define A64_NOP         0xd503201f
++#define A64_DMB_ISH     0xd5033bbf
++#define A64_DMB_ISHLD   0xd50339bf
++
++// LDR, LDRS or STR of a general register, address without offset
++static int order_can(uint32_t op)
++{
++    return (op&0x3f3ffc00)==0x39000000 && (op&0xc0c00000)!=0xc0800000/*PRFM*/;
++}
++
++// Memory of the emulator itself
++static int order_own(uint32_t op)
++{
++    int base = (op>>5)&31;
++    return base==xEmu || base==xSavedSP || base==31;
++}
++
++// Replaces ops[0] if it is a load or store to order. Gives the number of instructions
++static int order_expand(dynarec_arm_t* dyn, int ninst, uint32_t* ops)
++{
++    uint32_t op = ops[0];
++    if(!(dyn->insts[ninst].order&(ORDER_ACQ|ORDER_REL)) || !order_can(op) || order_own(op) || ((op>>5)&31)==xRSP)
++        return 1;
++    uint32_t regs = op&0xc00003ff;  // size, address and register
++    uint32_t reg = op&31;
++    if(!(op&0x00c00000)) {
++        ops[0] = A64_NOP;
++        ops[1] = 0x089ffc00|regs;   // STLR
++        return 2;
++    }
++    ops[0] = (cpuext.lrcpc?0x38bfc000:0x08dffc00)|regs; // LDAPR or LDAR
++    ops[1] = A64_NOP;
++    if(!(op&0x00800000))
++        return 2;
++    int bits = (8<<(op>>30))-1;
++    ops[2] = ((op&0x00400000)?0x13000000:0x93400000)|(bits<<10)|(reg<<5)|reg;   // SXTB, SXTH or SXTW
++    return 3;
++}
++
++int order_size(dynarec_arm_t* dyn, int ninst, uint32_t op)
++{
++    uint32_t ops[3] = {op};
++    return order_expand(dyn, ninst, ops)*sizeof(uint32_t);
++}
++
++void emit_op(dynarec_arm_t* dyn, int ninst, uint32_t op)
++{
++    uint32_t ops[3] = {op};
++    int n = dyn->x86_order?order_expand(dyn, ninst, ops):1;
++    for(int i=0; i<n; ++i) {
++        if(dyn->need_dump) print_opcode(dyn, ninst, ops[i]);
++        if((uintptr_t)dyn->block<dyn->tablestart)
++            *(uint32_t*)(dyn->block) = ops[i];
++        dyn->block += 4; dyn->native_size += 4;
++        dyn->insts[ninst].size2 += 4;
++    }
++}
++
++void order_note(dynarec_arm_t* dyn, int ninst, uint32_t op)
++{
++    uint8_t* order = &dyn->insts[ninst].order;
++    if((op&0xfffffc1f)==0xd63f0000) {   // BLR
++        *order |= ORDER_LD|ORDER_ST;
++        return;
++    }
++    if((op&0x0a000000)!=0x08000000 || (op&0x3b000000)==0x18000000 || (op&0x3f000000)==0x08000000 || order_own(op))
++        return; // no load or store, a constant, an exclusive one, or not for the guest
++    int vector = (op>>26)&1;
++    int store = !(op&0x00400000);
++    if((op&0x3a000000)==0x38000000) {   // one register
++        if(!vector) {
++            if((op&0xc0c00000)==0xc0800000)
++                return; // PRFM
++            store = !(op&0x00c00000);
++        } else if((op&0x01200c00)==0x00200800)
++            return;     // with an index register: that is how the x87 stack in emu is used
++    } else if((op&0x3e000000)==0x28000000 && (op&31)==31)
++        return;         // STP xZR, xZR: ymm registers in emu
++    if(dyn->insts[ninst].order_private || ((op>>5)&31)==xRSP) {
++        if(store) *order |= ORDER_STACK;
++    } else if(!vector && order_can(op))
++        *order |= store?ORDER_REL:ORDER_ACQ;
++    else
++        *order |= store?ORDER_ST:ORDER_LD;
++}
++
++// after pass 1: where are barriers needed?
++void updateOrder(dynarec_arm_t* dyn)
++{
++    if(!dyn->x86_order)
++        return;
++    for(int i=0; i<dyn->size; ++i) {
++        if(dyn->insts[i].lock)
++            dyn->insts[i].order = ORDER_LOCK;
++        dyn->insts[i].order_open = 0;
++    }
++    int again;
++    do {
++        again = 0;
++        for(int i=0; i<dyn->size; ++i) {
++            instruction_arm64_t* inst = &dyn->insts[i];
++            uint8_t order = inst->order;
++            uint8_t open = inst->order_open;
++            // when another block comes here, its stores can still be open, but its loads are not
++            if(!i || !inst->pred_sz || inst->sep || dyn->insts[i-1].x64.has_callret)
++                open |= OPEN_ST;
++            inst->order_open = open;
++            // what may not overtake them?
++            uint8_t close = 0;
++            if(order&(ORDER_ACQ|ORDER_LD|ORDER_ST))
++                close |= OPEN_LD;
++            if(order&ORDER_ST)
++                close |= OPEN_ST;
++            // on the way out?
++            if((inst->x64.jmp?(inst->x64.jmp_insts<0):!inst->x64.has_next) || inst->x64.has_callret || i==dyn->size-1)
++                close |= OPEN_LD;
++            if(order&ORDER_LOCK)
++                close = open = 0;
++            inst->order_before = close&open;
++            open &= ~close;
++            if(order&ORDER_LD)
++                open |= OPEN_LD;
++            if(order&(ORDER_REL|ORDER_ST|ORDER_STACK))
++                open |= OPEN_ST;
++            inst->order_after = (i==dyn->size-1 && (open&OPEN_LD))?1:0;
++            // this only ever adds something, so it comes to an end
++            #define GO(N) if(open&~dyn->insts[N].order_open) {dyn->insts[N].order_open |= open; if((N)<=i) again = 1;}
++            if(inst->x64.has_next && i+1<dyn->size)
++                GO(i+1);
++            if(inst->x64.jmp && inst->x64.jmp_insts>=0)
++                GO(inst->x64.jmp_insts);
++            #undef GO
++        }
++    } while(again);
++}
++
++int order_unaligned(uint32_t* pc)
++{
++    uint32_t op = *pc;
++    uint32_t regs = op&0xc00003ff;
++    int load = (op&0x3ffffc00)==0x38bfc000 || (op&0x3ffffc00)==0x08dffc00;
++    if(load && (pc[1]==A64_NOP || pc[1]==A64_DMB_ISHLD)) {
++        pc[1] = A64_DMB_ISHLD;
++        ClearCache(pc+1, sizeof(uint32_t));
++        *pc = 0x39400000|regs;
++        ClearCache(pc, sizeof(uint32_t));
++        return 1;
++    }
++    if((op&0x3ffffc00)==0x089ffc00 && (pc[-1]==A64_NOP || pc[-1]==A64_DMB_ISH)) {
++        pc[-1] = A64_DMB_ISH;
++        ClearCache(pc-1, sizeof(uint32_t));
++        *pc = 0x39000000|regs;
++        ClearCache(pc, sizeof(uint32_t));
++        __atomic_thread_fence(__ATOMIC_SEQ_CST);    // this time the barrier is not executed
++        return 1;
++    }
++    // another thread was faster
++    return ((op&0x3ffffc00)==0x39400000 && pc[1]==A64_DMB_ISHLD) || ((op&0x3ffffc00)==0x39000000 && pc[-1]==A64_DMB_ISH);
++}
+diff --git a/src/dynarec/arm64/dynarec_arm64_functions.h b/src/dynarec/arm64/dynarec_arm64_functions.h
+index fb8857b..521e1ca 100644
+--- a/src/dynarec/arm64/dynarec_arm64_functions.h
++++ b/src/dynarec/arm64/dynarec_arm64_functions.h
+@@ -91,6 +91,13 @@ void propagateFpuBarrier(dynarec_arm_t* dyn);
+ // propage the uneeded flags on XMM/YMM regs (done between step 0 and step 1)
+ void updateUneeded(dynarec_arm_t* dyn);
+ 
++// Order of an x86 processor with ordered loads and stores (BOX64_DYNAREC_STRONGMEM=5)
++void order_note(dynarec_arm_t* dyn, int ninst, uint32_t op);    // pass 1
++void updateOrder(dynarec_arm_t* dyn);
++int order_size(dynarec_arm_t* dyn, int ninst, uint32_t op);     // pass 2, in bytes
++void emit_op(dynarec_arm_t* dyn, int ninst, uint32_t op);       // pass 3
++int order_unaligned(uint32_t* pc);  // an ordered load or store at an unaligned address becomes a plain one with a barrier
++
+ void updateYmm0s(dynarec_arm_t* dyn, int ninst, int max_ninst_reached);
+ 
+ // add a preload of SSE/AVX register preload before i2, for a jump in ninst. Might not do it if there is jump in between that goes outside this ninst-i2 interval
+diff --git a/src/dynarec/arm64/dynarec_arm64_helper.c b/src/dynarec/arm64/dynarec_arm64_helper.c
+index 8b57be5..76875e5 100644
+--- a/src/dynarec/arm64/dynarec_arm64_helper.c
++++ b/src/dynarec/arm64/dynarec_arm64_helper.c
+@@ -34,11 +34,27 @@ uintptr_t geted(dynarec_arm_t* dyn, uintptr_t addr, int ninst, uint8_t nextop, u
+     int lock = l?((l==LOCK_LOCK)?1:2):0;
+     if(lock==2) *l = 0;
+ 
++    if(unscaled)
++        *unscaled = 0;
++    #if STEP > 0
++    if(X86_ORDER()) {
++        int base = (nextop&7) + (rex.b<<3);
++        if((nextop&7)==4 && !(rex.is32bits && rex.is67))
++            base = (PK(0)&7) + (rex.b<<3);
++        if(rex.seg || (base==_SP && !(rex.is32bits && rex.is67)))
++            dyn->insts[ninst].order_private = 1;
++        else if(STEP==1 || (dyn->insts[ninst].order&(ORDER_ACQ|ORDER_REL))) {
++            // ordered loads and stores need the whole address in a register
++            absmax = 0;
++            mask = 0;
++            unscaled = NULL;
++        }
++    }
++    #endif
++
+     if(rex.is32bits && rex.is67)
+         return geted16(dyn, addr, ninst, nextop, ed, hint, fixaddress, unscaled, absmax, mask, rex, s);
+ 
+-    if(unscaled)
+-        *unscaled = 0;
+     uint8_t ret = x2;
+     uint8_t scratch = x2;
+     *fixaddress = 0;
+@@ -197,7 +213,7 @@ uintptr_t geted(dynarec_arm_t* dyn, uintptr_t addr, int ninst, uint8_t nextop, u
+                         }
+                         ADDy_REG_LSL(ret, scratch, TO_NAT(sib_reg), (sib>>6));
+                     } else {
+-                        PASS3(int tmp = TO_NAT(sib & 0x07) + (rex.b << 3));
++                        int tmp = TO_NAT(sib & 0x07) + (rex.b << 3);
+                         if(sub) {
+                             SUBy_REG(ret, tmp, scratch);
+                         } else {
+@@ -205,7 +221,7 @@ uintptr_t geted(dynarec_arm_t* dyn, uintptr_t addr, int ninst, uint8_t nextop, u
+                         }
+                     }
+                 } else {
+-                    PASS3(int tmp = TO_NAT((nextop & 0x07) + (rex.b << 3)));
++                    int tmp = TO_NAT((nextop & 0x07) + (rex.b << 3));
+                     if(sub) {
+                         SUBy_REG(ret, tmp, scratch);
+                     } else {
+@@ -538,8 +554,23 @@ void iret_to_next(dynarec_arm_t* dyn, uintptr_t ip, int ninst, int is32bits, int
+     jump_to_epilog(dyn, 0, xRIP, ninst);
+ }
+ 
++// The end of a call to one of our own functions: if a signal came while it was running, it was kept back until now
++static void call_done(dynarec_arm_t* dyn, int ninst, int used1, int used2, int used3)
++{
++    int s = x6;
++    while(s==used1 || s==used2 || s==used3) --s;
++    STRx_U12(xZR, xEmu, offsetof(x64emu_t, in_helper));
++    LDRw_U12(s, xEmu, offsetof(x64emu_t, deferred_signal_count));
++    CBZw(s, 2*4);
++    UDF(HELPER_TRAP);
++}
++
+ void call_c(dynarec_arm_t* dyn, int ninst, arm64_consts_t fnc, int reg, int ret, int saveflags, int savereg)
+ {
++    // Most functions are short, and a signal can wait for them. In those the program itself may wait, or run its signal handler:
++    // all registers are in emu then, and a signal has to get through. x16 tells signals.c which call it is
++    int blocks = !saveflags || fnc==const_int3;
++    if(blocks) reg = 16;
+     MAYUSE(fnc);
+     CHECK_DFNONE(1);
+     #if STEP == 0
+@@ -563,6 +594,9 @@ void call_c(dynarec_arm_t* dyn, int ninst, arm64_consts_t fnc, int reg, int ret,
+     LDRx_U12(xR8, xEmu, offsetof(x64emu_t, win64_teb));
+     #endif
+     TABLE64C(reg, fnc);
++    if(!blocks) {
++        STRx_U12(xEmu, xEmu, offsetof(x64emu_t, in_helper));
++    }
+     BLR(reg);
+     if(ret>=0) {
+         MOVx_REG(ret, xEmu);
+@@ -590,6 +624,8 @@ void call_c(dynarec_arm_t* dyn, int ninst, arm64_consts_t fnc, int reg, int ret,
+     if(savereg!=x87pc && dyn->need_x87check) {
+         NATIVE_RESTORE_X87PC();
+     }
++    if(!blocks)
++        call_done(dyn, ninst, ret, savereg, -1);
+     //SET_NODF();
+ }
+ 
+@@ -620,6 +656,7 @@ void call_d(dynarec_arm_t* dyn, int ninst, arm64_consts_t fnc, int ret, int arg1
+     if(arg2!=-1)
+         FMOVD(1, arg2);
+     TABLE64C(x87pc, fnc);
++    STRx_U12(xEmu, xEmu, offsetof(x64emu_t, in_helper));
+     BLR(x87pc);
+     if(ret!=-1)
+         FMOVD(ret, 0);  // will not work if ret is 0..7 and XMM are used
+@@ -636,6 +673,7 @@ void call_d(dynarec_arm_t* dyn, int ninst, arm64_consts_t fnc, int ret, int arg1
+     #undef GO
+     LDRx_U12(xFlags, xEmu, offsetof(x64emu_t, eflags));
+     fpu_popcache(dyn, ninst, x1, 0);   // savereg will not be used
++    call_done(dyn, ninst, sav1, sav2, -1);
+     //SET_NODF();
+ }
+ 
+@@ -651,7 +689,12 @@ void call_n(dynarec_arm_t* dyn, int ninst, void* fnc, int w)
+     // x9..x15, x16,x17,x18 those needs to be saved by caller
+     // RDI, RSI, RDX, RCX, R8, R9 are used for function call
+     STPx_S7_preindex(xEmu, xRBX, xSP, -16);   // ARM64 stack needs to be 16byte aligned
++    // a signal handler can run during the call, and it needs all of them
++    STPx_S7_offset(xRAX, xRCX, xEmu, offsetof(x64emu_t, regs[_AX]));
++    STPx_S7_offset(xRDX, xRBX, xEmu, offsetof(x64emu_t, regs[_DX]));
+     STPx_S7_offset(xRSP, xRBP, xEmu, offsetof(x64emu_t, regs[_SP]));
++    STPx_S7_offset(xRSI, xRDI, xEmu, offsetof(x64emu_t, regs[_SI]));
++    STPx_S7_offset(xR8,  xR9,  xEmu, offsetof(x64emu_t, regs[_R8]));
+     // float and double args
+     if(abs(w)>1) {
+         MESSAGE(LOG_DUMP, "Getting %d XMM args\n", abs(w)-1);
+@@ -695,6 +738,7 @@ void call_n(dynarec_arm_t* dyn, int ninst, void* fnc, int w)
+ 
+ void grab_segdata(dynarec_arm_t* dyn, uintptr_t addr, int ninst, int reg, int segment)
+ {
++    dyn->insts[ninst].order_private = 1;
+     (void)addr;
+     int64_t j64;
+     MAYUSE(j64);
+@@ -2319,8 +2363,11 @@ static void flagsCacheTransform(dynarec_arm_t* dyn, int ninst)
+         return;
+     if(dyn->insts[ninst].f_exit==dyn->insts[jmp].f_entry)  // flags will be fully known, nothing we can do more
+         return;
+-    if(dyn->insts[jmp].df_notneeded)
++    if(dyn->insts[jmp].df_notneeded) {
++        if(dyn->insts[jmp].f_entry==status_none)
++            FORCE_DFNONE();
+         return;
++    }
+     MESSAGE(LOG_DUMP, "\tFlags fetch ---- ninst=%d -> %d\n", ninst, jmp);
+     int go_fetch = 0;
+     switch(dyn->insts[jmp].f_entry) {
+@@ -3002,5 +3049,5 @@ void checkCRC(dynarec_arm_t* dyn, int ninst)
+     SUBw_REG(x1, x1, x2);
+     CBZw(x1, 4+2*4);
+     TABLE64C(x3, const_native_next_invalidate);
+-    BLR(x3);
++    BR(x3);     // like all other ways out of a block
+ }
+diff --git a/src/dynarec/arm64/dynarec_arm64_helper.h b/src/dynarec/arm64/dynarec_arm64_helper.h
+index 7586592..7de518a 100644
+--- a/src/dynarec/arm64/dynarec_arm64_helper.h
++++ b/src/dynarec/arm64/dynarec_arm64_helper.h
+@@ -1023,7 +1023,7 @@
+         { GRABFLAGS(((dyn->insts[ninst].x64.gen_flags&X_PEND)?X_ALL:dyn->insts[ninst].x64.gen_flags)&(~(A))); }\
+     if(dyn->insts[ninst].x64.gen_flags) switch(B) {                                             \
+         case SF_SET_DF: dyn->f = status_set; break;                                             \
+-        case SF_SET_NODF: break;                                                                \
++        case SF_SET_NODF: CHECK_DFNONE(0); break;                                               \
+         case SF_SUBSET:                                                                         \
+         case SF_SUBSET_PENDING:                                                                 \
+         case SF_SET:                                                                            \
+diff --git a/src/dynarec/arm64/dynarec_arm64_pass1.h b/src/dynarec/arm64/dynarec_arm64_pass1.h
+index fc85148..98065bd 100644
+--- a/src/dynarec/arm64/dynarec_arm64_pass1.h
++++ b/src/dynarec/arm64/dynarec_arm64_pass1.h
+@@ -1,7 +1,7 @@
+ #define INIT    
+ #define FINI
+ #define MESSAGE(A, ...) do {} while (0)
+-#define EMIT(A) do {} while (0)
++#define EMIT(A) do {if(dyn->x86_order) order_note(dyn, ninst, (uint32_t)(A));} while (0)
+ 
+ // do not update dyn->f for SETFLAGS(..., SF_SET_PENDING) because it will use either DF_NONE or DF_SET anyway (similar to SF_SET_NODF)
+ #define SETFLAGS(A,B)                                                   \
+diff --git a/src/dynarec/arm64/dynarec_arm64_pass2.h b/src/dynarec/arm64/dynarec_arm64_pass2.h
+index cb0bf4e..b1cc9e3 100644
+--- a/src/dynarec/arm64/dynarec_arm64_pass2.h
++++ b/src/dynarec/arm64/dynarec_arm64_pass2.h
+@@ -6,7 +6,7 @@
+         }
+ 
+ #define MESSAGE(A, ...) do {} while (0)
+-#define EMIT(A)     do{dyn->insts[ninst].size+=4; dyn->native_size+=4;}while(0)
++#define EMIT(A)     do{int size_ = dyn->x86_order?order_size(dyn, ninst, (uint32_t)(A)):4; dyn->insts[ninst].size+=size_; dyn->native_size+=size_;}while(0)
+ #define ENDPREFIX   dyn->prefixsize = dyn->native_size; dyn->insts[ninst].address = dyn->native_size; dyn->insts[ninst].size = 0
+ #define NEW_INST                                                                                        \
+         if(ninst) {                                                                                     \
+@@ -14,6 +14,7 @@
+                 dyn->insts_size += 1+((dyn->insts[ninst-1].x64.size>(dyn->insts[ninst-1].size/4))?dyn->insts[ninst-1].x64.size:(dyn->insts[ninst-1].size/4))/15; \
+                 dyn->insts[ninst].ymm0_pass2 = dyn->ymm_zero;                                           \
+         }                                                                                               \
++        arch_entry(dyn, ninst);                                                                         \
+         AREFLAGSNEEDED()
+ #define INST_EPILOG dyn->insts[ninst].epilog = dyn->native_size; 
+ #define INST_NAME(name) 
+diff --git a/src/dynarec/arm64/dynarec_arm64_pass3.h b/src/dynarec/arm64/dynarec_arm64_pass3.h
+index a6b455d..03fb274 100644
+--- a/src/dynarec/arm64/dynarec_arm64_pass3.h
++++ b/src/dynarec/arm64/dynarec_arm64_pass3.h
+@@ -3,14 +3,7 @@
+     if(ninst)       \
+         addInst(dyn->instsize, &dyn->insts_size, dyn->insts[ninst-1].x64.size, dyn->insts[ninst-1].size/4); \
+     addInst(dyn->instsize, &dyn->insts_size, 0, 0);
+-#define EMIT(A)                                         \
+-    do{                                                 \
+-        if(dyn->need_dump) print_opcode(dyn, ninst, (uint32_t)(A)); \
+-        if((uintptr_t)dyn->block<dyn->tablestart)       \
+-            *(uint32_t*)(dyn->block) = (uint32_t)(A);   \
+-        dyn->block += 4; dyn->native_size += 4;         \
+-        dyn->insts[ninst].size2 += 4;                   \
+-    }while(0)
++#define EMIT(A)     emit_op(dyn, ninst, (uint32_t)(A))
+ 
+ #define MESSAGE(A, ...)                                                   \
+     do {                                                                  \
+diff --git a/src/dynarec/arm64/dynarec_arm64_private.h b/src/dynarec/arm64/dynarec_arm64_private.h
+index af2e046..bed1273 100644
+--- a/src/dynarec/arm64/dynarec_arm64_private.h
++++ b/src/dynarec/arm64/dynarec_arm64_private.h
+@@ -16,6 +16,21 @@ typedef struct box64env_s box64env_t;
+ #define NF_CF   (1<<3)
+ #define NF_PF_V (1<<4)
+ 
++// From this level of BOX64_DYNAREC_STRONGMEM on, loads and stores have the order of an x86 processor
++#define STRONGMEM_X86   5
++
++// What an opcode does with the guest memory
++#define ORDER_ACQ   (1<<0)  // load with LDAPR
++#define ORDER_REL   (1<<1)  // store with STLR
++#define ORDER_LD    (1<<2)  // load that stays a plain one: of a vector register, of a pair, or done by a function of ours
++#define ORDER_ST    (1<<3)
++#define ORDER_STACK (1<<4)  // store on the stack
++#define ORDER_LOCK  (1<<5)  // full barriers on both sides
++
++// Accesses that the next ones could overtake
++#define OPEN_LD     (1<<0)
++#define OPEN_ST     (1<<1)
++
+ // Nothing happens to the native flags
+ #define NAT_FLAG_OP_NONE        0
+ // Native flags are touched on this opcode
+@@ -127,6 +142,11 @@ typedef struct instruction_arm64_s {
+     uint8_t             last_write:1;    // [strongmem] the last write in a SEQ
+     uint8_t             lock:1;          // [strongmem] lock semantic
+     uint8_t             wfe:1;           // opcode uses sevl + wfe
++    uint8_t             order;           // [x86 order] what this opcode does with the guest memory, see ORDER_xxx
++    uint8_t             order_open;      // [x86 order] what can still be without an order when it starts, see OPEN_xxx
++    uint8_t             order_private:1; // [x86 order] its operand is on the stack or in the thread's own segment
++    uint8_t             order_before:2;  // [x86 order] barrier at its start: 1 for loads, 2 for stores
++    uint8_t             order_after:1;   // [x86 order] barrier for loads at its end
+     uint8_t             sep:1;           // opcode is a secondary entry point
+     uint8_t             set_nat_flags;  // 0 or combinaison of native flags define
+     uint8_t             use_nat_flags;  // 0 or combinaison of native flags define
+@@ -196,6 +216,7 @@ typedef struct dynarec_arm_s {
+     int                 forward_ninst;  // ninst at the forward point
+     uint16_t            ymm_zero;   // bitmap of ymm to zero at purge
+     uint8_t             smwrite;    // for strongmem model emulation
++    uint8_t             x86_order;  // ordered loads and stores instead of barriers
+     uint8_t             doublepush;
+     uint8_t             doublepop;
+     uint8_t             always_test;
+diff --git a/src/dynarec/dynarec.c b/src/dynarec/dynarec.c
+index 5800f16..816b3cc 100644
+--- a/src/dynarec/dynarec.c
++++ b/src/dynarec/dynarec.c
+@@ -15,6 +15,7 @@
+ #include "x64trace.h"
+ #include "threads.h"
+ #include "alternate.h"
++#include "signals.h"
+ #ifdef DYNAREC
+ #include "dynablock.h"
+ #include "dynablock_private.h"
+@@ -224,12 +225,16 @@ void EmuRun(x64emu_t* emu, int use_dynarec, int no_alt)
+             emu->old_savedsp = emu->xSPSave;
+             #endif
+             emu->flags.jmpbuf_ready = 1;
++            // without the signal mask: that was set long ago, maybe while the thread was not ready for signals yet
+             #ifdef ANDROID
+-            if ((skip = SigSetJmp(*(JUMPBUFF*)emu->jmpbuf, 1)))
++            if ((skip = SigSetJmp(*(JUMPBUFF*)emu->jmpbuf, 0)))
+             #else
+-            if ((skip = SigSetJmp(emu->jmpbuf, 1)))
++            if ((skip = SigSetJmp(emu->jmpbuf, 0)))
+             #endif
+             {
++                #ifndef _WIN32
++                pthread_sigmask(SIG_SETMASK, &emu->jmp_mask, NULL);
++                #endif
+                 dynarec_log(LOG_DEBUG, "Setjmp EmuRun, fs=0x%x will %sskip dynarec next\n", emu->segs[_FS], (skip==3)?"not ":"");
+                 #ifdef DYNAREC
+                 if(BOX64ENV(dynarec_test)) {
+@@ -240,6 +245,7 @@ void EmuRun(x64emu_t* emu, int use_dynarec, int no_alt)
+                 #endif
+                 if(skip==3)
+                     skip = 0;
++                offer_deferred_signals(emu);
+             }
+         }
+         if(emu->flags.need_jmpbuf)
+@@ -294,7 +300,10 @@ void EmuRun(x64emu_t* emu, int use_dynarec, int no_alt)
+                 skip = 0;
+                 if (BOX64ENV(dynarec_test))
+                     emu->test.clean = 0;
++                // an instruction is done step by step here, so a signal has to wait
++                enter_critical_section();
+                 Run(emu, 1);
++                leave_critical_section();
+             } else {
+                 dynarec_log(LOG_DEBUG, "%04d|Running DynaRec Block @%p (%p) of %d x64 insts (hash=0x%x) emu=%p\n", GetTID(), (void*)R_RIP, block->block, block->isize, block->hash, emu);
+                 if(!BOX64ENV(dynarec_df)) {
+diff --git a/src/dynarec/dynarec_arch.h b/src/dynarec/dynarec_arch.h
+index aa908ec..398a370 100644
+--- a/src/dynarec/dynarec_arch.h
++++ b/src/dynarec/dynarec_arch.h
+@@ -26,7 +26,7 @@
+ #define RAZ_SPECIFIC(A, N)      rasNativeState(A, N)
+ #define UPDATE_SPECIFICS(A)     updateYmm0s(dyn, 0, 0); updateNativeFlags(A); propagateFpuBarrier(A)
+ #define PREUPDATE_SPECIFICS(A)
+-#define POSTUPDATE_SPECIFICS(A) updateUneeded(A)
++#define POSTUPDATE_SPECIFICS(A) updateUneeded(A); updateOrder(A)
+ #define ARCH_SIZE(A)    get_size_arch(A)
+ #define ARCH_FILL(A, B, C) populate_arch(A, B, C)
+ #define ARCH_ADJUST(A, B, C, D) adjust_arch(A, B, C, D)
+diff --git a/src/dynarec/dynarec_helper.h b/src/dynarec/dynarec_helper.h
+index 33c35e3..fbddadd 100644
+--- a/src/dynarec/dynarec_helper.h
++++ b/src/dynarec/dynarec_helper.h
+@@ -27,6 +27,12 @@
+  * 2: Includes LEVEL1, plus a2, b2, c2
+  * 3: Includes LEVEL2, plus d
+  *
++ * 5: ARM64 only, none of the barriers above. The order of an x86 processor comes from the instructions: a load of a general
++ *    register is made with LDAPR and a store with STLR, and there are barriers only around the accesses that have no such
++ *    instruction (see order_expand and updateOrder in arm64/dynarec_arm64_functions.c)
++ * 6: Like 5, but without an order between two accesses of vector registers
++ * 7: Like 6, and in 32bits code the memory around EBP counts as stack too
++ *
+  * WEAKBARRIER levels (fine-grained):
+  * 1: Use dmb.ishld and dmb.ishst over dmb.ish for more performance
+  * 2. All 1. Plus disabled the last write barriers (c1, c2)
+@@ -37,7 +43,12 @@
+ #define STRONGMEM_SEQ_WRITE  3 // The level of a barrier at every third memory store will be  put
+ #define STRONGMEM_QEMU       4 // The level of a mimic to QEMU's strong memory model
+ 
+-#define STRONGMEM_LEVEL() ((box64_wine && VolatileRangesContains(ip)) ? 0 : BOX64DRENV(dynarec_strongmem))
++#ifdef ARM64
++#define X86_ORDER() dyn->x86_order
++#else
++#define X86_ORDER() 0
++#endif
++#define STRONGMEM_LEVEL() ((X86_ORDER() || (box64_wine && VolatileRangesContains(ip))) ? 0 : BOX64DRENV(dynarec_strongmem))
+ 
+ #if STEP == 1
+ 
+diff --git a/src/dynarec/dynarec_native.c b/src/dynarec/dynarec_native.c
+index 70c9fcf..ca53f27 100644
+--- a/src/dynarec/dynarec_native.c
++++ b/src/dynarec/dynarec_native.c
+@@ -515,6 +515,9 @@ dynablock_t* FillBlock64(uintptr_t addr, int is32bits, int inst_max, int is_new,
+     helper.next_cap = MAX_INSTS;
+     helper.table64 = NULL;
+     helper.env = GetCurEnvByAddr(addr);
++    #ifdef ARM64
++    helper.x86_order = helper.env->dynarec_strongmem>=STRONGMEM_X86;
++    #endif
+     if(prot&PROT_NEVERCLEAN) {
+         helper.always_test = 1;
+     }
+diff --git a/src/dynarec/dynarec_native_functions.c b/src/dynarec/dynarec_native_functions.c
+index cc39acc..1792bb5 100644
+--- a/src/dynarec/dynarec_native_functions.c
++++ b/src/dynarec/dynarec_native_functions.c
+@@ -788,8 +788,8 @@ static int flagsCacheNeedsTransform(dynarec_native_t* dyn, int ninst) {
+     // df_none is now a defered information
+     if(dyn->insts[ninst].f_exit==dyn->insts[jmp].f_entry)
+         return 0;
+-    if(dyn->insts[jmp].df_notneeded)
+-        return 0;
++    if(dyn->insts[jmp].df_notneeded)    // no flags are needed there, but the code after it can rely on df being none in memory
++        return (dyn->insts[jmp].f_entry==status_none)?1:0;
+     if((dyn->insts[jmp].f_entry==status_none_pending) && (dyn->insts[ninst].f_exit!=status_none_pending))
+         return 1;
+     switch (dyn->insts[jmp].f_entry) {
+diff --git a/src/dynarec/dynarec_native_pass.c b/src/dynarec/dynarec_native_pass.c
+index 15f15ca..47b0d93 100644
+--- a/src/dynarec/dynarec_native_pass.c
++++ b/src/dynarec/dynarec_native_pass.c
+@@ -232,7 +232,15 @@ uintptr_t native_pass(dynarec_native_t* dyn, uintptr_t addr, int alternate, int
+             WILLWRITE();
+         }
+ 
+-        int is_opcode_volatile = /*box64_wine &&*/ VolatileRangesContains(ip) && VolatileOpcodesHas(ip);
++        #ifdef ARM64
++        switch(dyn->insts[ninst].order_before) {
++            case 1: DMB_ISHLD(); break;
++            case 2: DMB_ISHST(); break;
++            case 3: DMB_ISH(); break;
++        }
++        #endif
++
++        int is_opcode_volatile = /*box64_wine &&*/ !X86_ORDER() && VolatileRangesContains(ip) && VolatileOpcodesHas(ip);
+         if (is_opcode_volatile && !dyn->insts[ninst].lock)
+             DMB_ISHST();
+         #endif
+@@ -319,6 +327,10 @@ uintptr_t native_pass(dynarec_native_t* dyn, uintptr_t addr, int alternate, int
+         #if STEP > 1
+         if (is_opcode_volatile || dyn->insts[ninst].lock)
+             DMB_ISH();
++        #ifdef ARM64
++        if(dyn->insts[ninst].order_after)
++            DMB_ISHLD();
++        #endif
+         #endif
+         #ifdef ARM64
+         if(dyn->insts[ninst].x64.has_next && dyn->insts[ninst+1].preload_xmmymm) {
+diff --git a/src/elfs/elfloader.c b/src/elfs/elfloader.c
+index 89c248e..535e2e8 100644
+--- a/src/elfs/elfloader.c
++++ b/src/elfs/elfloader.c
+@@ -47,6 +47,7 @@
+ #include "../emu/x64run_private.h"
+ #include "../tools/bridge_private.h"
+ #include "x64tls.h"
++#include "guest_exec.h"
+ 
+ #ifndef STATICBUILD
+ void startMallocHook();
+diff --git a/src/emu/x64emu.c b/src/emu/x64emu.c
+index 5b3c1e3..623cbac 100644
+--- a/src/emu/x64emu.c
++++ b/src/emu/x64emu.c
+@@ -45,7 +45,8 @@ static void reset_deferred_signal(x64emu_t* emu)
+ {
+     #ifndef _WIN32
+     emu->critical_section = 0;
+-    emu->deferred_signal_processing = 0;
++    emu->in_helper = 0;
++    memset(&emu->step, 0, sizeof(emu->step));
+     emu->deferred_signal_count = 0;
+     memset((void*)emu->deferred_signal_pending, 0, sizeof(emu->deferred_signal_pending));
+     memset(emu->deferred_siginfo, 0, sizeof(emu->deferred_siginfo));
+@@ -185,6 +186,12 @@ static void internalFreeX64(x64emu_t* emu)
+         munmap(emu->stack2free, emu->size_stack);
+         freeProtection((uintptr_t)emu->stack2free, emu->size_stack);
+     }
++    #ifndef _WIN32
++    if(emu && emu->step.mem) {
++        InternalMunmap(emu->step.mem, emu->step.mem_size);
++        emu->step.mem = NULL;
++    }
++    #endif
+     #ifdef BOX32
+     if(emu->res_state_32)
+         actual_free(emu->res_state_32);
+diff --git a/src/emu/x64emu_private.h b/src/emu/x64emu_private.h
+index f5301c1..d8e9048 100644
+--- a/src/emu/x64emu_private.h
++++ b/src/emu/x64emu_private.h
+@@ -58,6 +58,18 @@ typedef struct emu_flags_s {
+ 
+ #define N_SCRATCH 200
+ 
++#ifndef _WIN32
++// A private copy of a block, in which a thread runs up to the next place where it can be interrupted (see signals.c)
++typedef struct step_s {
++    int         active;
++    uintptr_t   code;       // the copy
++    uintptr_t   original;   // of this
++    size_t      size;
++    void*       mem;        // the memory for copies stays with the thread
++    size_t      mem_size;
++} step_t;
++#endif
++
+ typedef struct x64emu_s {
+     // cpu
+     reg64_t     regs[16];
+@@ -107,6 +119,11 @@ typedef struct x64emu_s {
+     forkpty_t*  forkpty_info;
+     emu_flags_t flags;
+     x64test_t   test;       // used for dynarec testing
++    #ifndef _WIN32
++    // see signals.c. Those two are here because translated code uses them
++    uintptr_t   in_helper;  // not 0 while translated code waits for one of our own short functions
++    volatile sig_atomic_t deferred_signal_count;
++    #endif
+     // scratch stack, used for alignment of double and 64bits ints on arm. 200 elements should be enough
+     __int128_t dummy_align; // here to have scratch 128bits aligned
+     uint64_t scratch[N_SCRATCH];
+@@ -123,6 +140,9 @@ typedef struct x64emu_s {
+     void*       init_stack; // initial stack (owned or not)
+     uint32_t    size_stack; // stack size (owned or not)
+     JUMPBUFF*   jmpbuf;
++    #ifndef _WIN32
++    sigset_t    jmp_mask;   // the signals to block after a jump to jmpbuf
++    #endif
+     #if defined(RV64) || defined(PPC64LE)
+     uintptr_t   old_savedsp;
+     #endif
+@@ -142,10 +162,9 @@ typedef struct x64emu_s {
+     uintptr_t   sud_len;      // always allowed range len
+     #ifndef _WIN32
+     volatile sig_atomic_t critical_section;
+-    volatile sig_atomic_t deferred_signal_processing;
+-    volatile sig_atomic_t deferred_signal_count;
+     volatile sig_atomic_t deferred_signal_pending[MAX_SIGNAL+1];
+     siginfo_t   deferred_siginfo[MAX_SIGNAL+1];
++    step_t      step;
+     #endif
+     #ifdef BOX32
+     int         libc_err;   // copy of errno from libc
+diff --git a/src/emu/x64run.c b/src/emu/x64run.c
+index 60ae874..4a9e921 100644
+--- a/src/emu/x64run.c
++++ b/src/emu/x64run.c
+@@ -57,6 +57,9 @@ int Run(x64emu_t *emu, int step)
+     int unimp = 0;
+     int is32bits = (emu->segs[_CS]==0x23);
+     int tf = ACCESS_FLAG(F_TF);
++    #if defined(ARM64) && !defined(TEST_INTERPRETER)
++    int x86_order = BOX64ENV(dynarec_strongmem)>=5; // see dynarec_arm64_functions.c
++    #endif
+ 
+     if(emu->quit)
+         return 0;
+@@ -83,6 +86,10 @@ x64emurun:
+ #endif
+         emu->old_ip = addr;
+ 
++        #if defined(ARM64) && !defined(TEST_INTERPRETER)
++        if(x86_order)
++            __atomic_thread_fence(__ATOMIC_SEQ_CST);
++        #endif
+         #ifndef TEST_INTERPRETER
+         // check the TRACE flag before going to next
+         if(tf) {
+diff --git a/src/emu/x64syscall.c b/src/emu/x64syscall.c
+index 3dfb57e..5aca8c5 100644
+--- a/src/emu/x64syscall.c
++++ b/src/emu/x64syscall.c
+@@ -537,7 +537,7 @@ void EXPORT x64Syscall(x64emu_t *emu)
+ }
+ void EXPORT x64Syscall_linux(x64emu_t *emu)
+ {
+-    RESET_FLAGS(emu);
++    // the flags stay as they are, also those that are still pending
+     uint32_t s = R_EAX; // EAX? (syscalls only go up to 547 anyways)
+     int log = 0;
+     char t_buff[256] = "\0";
+@@ -580,7 +580,7 @@ void EXPORT x64Syscall_linux(x64emu_t *emu)
+                 if(s==258) {if(log) snprintf(buff2, 127, " [sys_mkdirat(%d, %s, 0x%x]", R_EDI, (char*)R_RSI, R_EDX);}; 
+                 S_RAX = syscall(sc, R_RDI, R_RSI, R_RDX); 
+                 break;
+-            case 4: S_RAX = syscall(sc, R_RDI, R_RSI, R_RDX, R_R10); break;
++            case 4: S_RAX = (s==14)?my_syscall_rt_sigprocmask(S_EDI, (void*)R_RSI, (void*)R_RDX, R_R10):syscall(sc, R_RDI, R_RSI, R_RDX, R_R10); break;
+             case 5: 
+                 if(s==165) {if(log) snprintf(buff2, 127, " [sys_mount(%s, %s, %s, 0x%lx, %s]", (char*)R_RDI, (char*)R_RSI, (char*)R_RDX, R_R10, R_R8?(char*)R_R8:"(nil)");}; 
+                 S_RAX = syscall(sc, R_RDI, R_RSI, R_RDX, R_R10, R_R8); 
+@@ -1094,7 +1094,7 @@ long EXPORT my_syscall(x64emu_t *emu)
+             case 1: return syscall(sc, R_RSI);
+             case 2: return syscall(sc, R_RSI, R_RDX);
+             case 3: return syscall(sc, R_RSI, R_RDX, R_RCX);
+-            case 4: return syscall(sc, R_RSI, R_RDX, R_RCX, R_R8);
++            case 4: return (s==14)?my_syscall_rt_sigprocmask(S_ESI, (void*)R_RDX, (void*)R_RCX, R_R8):syscall(sc, R_RSI, R_RDX, R_RCX, R_R8);
+             case 5: return syscall(sc, R_RSI, R_RDX, R_RCX, R_R8, R_R9);
+             case 6: return syscall(sc, R_RSI, R_RDX, R_RCX, R_R8, R_R9, u64(0));
+             default:
+diff --git a/src/emu/x87emu_private.c b/src/emu/x87emu_private.c
+index ef4c625..c8c8a4b 100644
+--- a/src/emu/x87emu_private.c
++++ b/src/emu/x87emu_private.c
+@@ -419,7 +419,7 @@ void fpu_fxsave64(x64emu_t* emu, void* ed)
+     uint8_t tags = 0;
+     for (int i=0; i<8; ++i)
+         tags |= (((emu->fpu_tags>>(i*2))&0b11)?0:1)<<i;
+-    p->TagWord = emu->fpu_tags;
++    p->TagWord = tags;
+     p->ErrorOpcode = 0;
+     p->ErrorOffset = 0;
+     p->DataOffset = 0;
+@@ -504,7 +504,7 @@ void fpu_xsave_mask(x64emu_t* emu, void* ed, int is32bits, uint64_t mask)
+         uint8_t tags = 0;
+         for (int i=0; i<8; ++i)
+             tags |= (((emu->fpu_tags>>(i*2))&0b11)?0:1)<<i;
+-        p->TagWord = emu->fpu_tags;
++        p->TagWord = tags;
+         p->ErrorOpcode = 0;
+         p->ErrorOffset = 0;
+         p->DataOffset = 0;
+diff --git a/src/include/box64context.h b/src/include/box64context.h
+index a814361..0f7272e 100644
+--- a/src/include/box64context.h
++++ b/src/include/box64context.h
+@@ -252,9 +252,30 @@ typedef struct box64context_s {
+ } box64context_t;
+ 
+ #ifndef USE_CUSTOM_MUTEX
+-#define mutex_lock(A)    pthread_mutex_lock(A)
+-#define mutex_trylock(A) pthread_mutex_trylock(A)
+-#define mutex_unlock(A)  pthread_mutex_unlock(A)
++// A thread that holds one of those must not run a signal handler of the program: the handler could need the same lock,
++// or find what it protects half changed. So a signal has to wait until the lock is free again (see signals.c)
++void enter_critical_section();
++void leave_critical_section();
++static inline int mutex_lock(pthread_mutex_t* m)
++{
++    enter_critical_section();
++    int ret = pthread_mutex_lock(m);
++    if(ret) leave_critical_section();
++    return ret;
++}
++static inline int mutex_trylock(pthread_mutex_t* m)
++{
++    enter_critical_section();
++    int ret = pthread_mutex_trylock(m);
++    if(ret) leave_critical_section();
++    return ret;
++}
++static inline int mutex_unlock(pthread_mutex_t* m)
++{
++    int ret = pthread_mutex_unlock(m);
++    if(!ret) leave_critical_section();
++    return ret;
++}
+ #else
+ #define mutex_lock(A)                             \
+     do {                                          \
+diff --git a/src/include/env.h b/src/include/env.h
+index f2991d7..2df4d3d 100644
+--- a/src/include/env.h
++++ b/src/include/env.h
+@@ -69,7 +69,7 @@ extern char* ftrace_name;
+     INTEGER(BOX64_DYNAREC_PAUSE, dynarec_pause, 0, 0, 3, 1, 2)                   \
+     BOOLEAN(BOX64_DYNAREC_PERFMAP, dynarec_perf_map, 0, 0, 0)                    \
+     INTEGER(BOX64_DYNAREC_SAFEFLAGS, dynarec_safeflags, 1, 0, 2, 1, 2)           \
+-    INTEGER(BOX64_DYNAREC_STRONGMEM, dynarec_strongmem, 0, 0, 4, 1, 3)           \
++    INTEGER(BOX64_DYNAREC_STRONGMEM, dynarec_strongmem, 0, 0, 5, 1, 3)           \
+     BOOLEAN(BOX64_DYNAREC_TBB, dynarec_tbb, 1, 0, 0)                             \
+     STRING(BOX64_DYNAREC_TEST, dynarec_test_str, 1, 0)                           \
+     BOOLEAN(BOX64_DYNAREC_TEST_NODUP, dynarec_test_nodup, 0, 1, 0)               \
+diff --git a/src/include/guest_exec.h b/src/include/guest_exec.h
+new file mode 100644
+index 0000000..4adee0a
+--- /dev/null
++++ b/src/include/guest_exec.h
+@@ -0,0 +1,8 @@
++#ifndef __GUEST_EXEC_H_
++#define __GUEST_EXEC_H_
++#include <sys/mman.h>
++// Android refuses to make a changed private file mapping executable (SELinux execmod).
++// Guest code is only ever read by the translator, so it never needs the host's exec bit.
++static inline int host_prot(int prot) { return (prot & PROT_EXEC) ? ((prot & ~PROT_EXEC) | PROT_READ) : prot; }
++#define mprotect(addr, len, prot) mprotect(addr, len, host_prot(prot))
++#endif
+diff --git a/src/include/hostext.h b/src/include/hostext.h
+index fa638c9..6db980c 100644
+--- a/src/include/hostext.h
++++ b/src/include/hostext.h
+@@ -19,6 +19,7 @@ typedef union cpu_ext_s {
+         uint64_t frintts : 1;
+         uint64_t afp : 1;
+         uint64_t rndr : 1;
++        uint64_t lrcpc : 1;
+ #elif defined(RV64)
+         uint64_t vlen : 8; // Not *8, 8bits should be enugh? that's 2048 vector
+         uint64_t zba : 1;
+diff --git a/src/include/signals.h b/src/include/signals.h
+index 930cc35..c969686 100644
+--- a/src/include/signals.h
++++ b/src/include/signals.h
+@@ -70,10 +70,11 @@ int my_sigaction(x64emu_t* emu, int signum, const x64_sigaction_t *act, x64_siga
+ int my___sigaction(x64emu_t* emu, int signum, const x64_sigaction_t *act, x64_sigaction_t *oldact);
+ 
+ int my_syscall_rt_sigaction(x64emu_t* emu, int signum, const x64_sigaction_restorer_t *act, x64_sigaction_restorer_t *oldact, int sigsetsize);
++long my_syscall_rt_sigprocmask(int how, const void* set, void* old, size_t size);
+ 
+ void enter_critical_section();
+ void leave_critical_section();
+-int defer_signal(x64emu_t* emu, int signum, siginfo_t* info);
++void offer_deferred_signals(x64emu_t* emu);
+ void cancel_deferred_signal_processing(x64emu_t* emu);
+ 
+ void init_signal_helper(box64context_t* context);
+diff --git a/src/libtools/signal32.c b/src/libtools/signal32.c
+index 35dfd04..e2d5dc5 100644
+--- a/src/libtools/signal32.c
++++ b/src/libtools/signal32.c
+@@ -485,7 +485,7 @@ int unlockMutex();
+ int write_opcode(uintptr_t rip, uintptr_t native_ip, int is32bits);
+ #define is_memprot_locked (1<<1)
+ #define is_dyndump_locked (1<<8)
+-int my_sigactionhandler_oldcode_32(x64emu_t* emu, int32_t sig, int simple, siginfo_t* info, void * ucntx, int* old_code, void* cur_db)
++int my_sigactionhandler_oldcode_32(x64emu_t* emu, int32_t sig, int simple, siginfo_t* info, void * ucntx, int* old_code, void* cur_db, sigset_t* mask)
+ {
+     int Locks = unlockMutex();
+     int log_minimum = (BOX64ENV(showsegv))?LOG_NONE:((sig==X64_SIGSEGV && my_context->is_sigaction[sig])?LOG_DEBUG:LOG_INFO);
+@@ -775,6 +775,7 @@ int my_sigactionhandler_oldcode_32(x64emu_t* emu, int32_t sig, int simple, sigin
+             dynablock_leave_runtime((dynablock_t*)cur_db);
+             #endif
+             cancel_deferred_signal_processing(emu);
++            emu->jmp_mask = *mask;
+             #ifdef ANDROID
+             siglongjmp(*emu->jmpbuf, skip);
+             #else
+@@ -844,7 +845,8 @@ void my32_sigactionhandler(int32_t sig, siginfo_t* info, void * ucntx)
+     void* db = NULL;
+     #endif
+ 
+-    my_sigactionhandler_oldcode_32(emu, sig, 0, info, ucntx, NULL, db);
++    sigset_t mask = p->uc_sigmask;
++    my_sigactionhandler_oldcode_32(emu, sig, 0, info, ucntx, NULL, db, &mask);
+ }
+ 
+ 
+diff --git a/src/libtools/signal_private.h b/src/libtools/signal_private.h
+index 8923119..b2bc86a 100644
+--- a/src/libtools/signal_private.h
++++ b/src/libtools/signal_private.h
+@@ -80,7 +80,7 @@ struct x64_fpstate
+   uint64_t          rdp;
+   uint32_t          mxcsr;
+   uint32_t          mxcsr_mask;
+-  struct x64_fpreg  _st[8];
++  struct x64_fpxreg _st[8];   // 16 bytes each, or res below would lie on xmm12 to xmm15
+   struct x64_xmmreg _xmm[16];
+   uint32_t          res[24];
+ }__attribute__((packed));
+diff --git a/src/libtools/signals.c b/src/libtools/signals.c
+index 2745893..50cfc3e 100644
+--- a/src/libtools/signals.c
++++ b/src/libtools/signals.c
+@@ -132,11 +132,25 @@ uint64_t RunFunctionHandler(x64emu_t* emu, int* exit, int dynarec, x64_ucontext_
+     int old_cs = R_CS;
+     R_CS = 0x33;
+ 
++    // the handler may be paused itself, while what it interrupted still needs its copy of a block
++    uintptr_t old_helper = emu->in_helper;
++    step_t old_step = emu->step;
++    emu->in_helper = 0;
++    if(old_step.active)
++        memset(&emu->step, 0, sizeof(emu->step));
++
+     if(dynarec)
+         DynaCall(emu, fnc, 0);
+     else
+         EmuCall(emu, fnc);
+ 
++    if(old_step.active) {
++        if(emu->step.mem)
++            InternalMunmap(emu->step.mem, emu->step.mem_size);
++        emu->step = old_step;
++    }
++    emu->in_helper = old_helper;
++
+     if(nargs>6 && !emu->flags.longjmp)
+         R_RSP+=((nargs-6+align)*sizeof(void*));
+ 
+@@ -260,9 +274,20 @@ x64emu_t* getEmuSignal(x64emu_t* emu, ucontext_t* p, dynablock_t* db)
+ 
+ void my_sigactionhandler_oldcode(x64emu_t* emu, int32_t sig, int simple, siginfo_t* info, void* ucntx, int* old_code, void* cur_db, uintptr_t x64pc);
+ #ifdef BOX32
+-int my_sigactionhandler_oldcode_32(x64emu_t* emu, int32_t sig, int simple, siginfo_t* info, void * ucntx, int* old_code, void* cur_db);
++int my_sigactionhandler_oldcode_32(x64emu_t* emu, int32_t sig, int simple, siginfo_t* info, void * ucntx, int* old_code, void* cur_db, sigset_t* mask);
+ #endif
+ 
++// ---------------------------------------------------------------------------------------------------------------------
++// A signal from another thread can come at any moment. Its handler in the program looks at the registers, and may change
++// them: this is how Wine pauses a thread, and how .NET moves one to another place for its garbage collection. So the handler
++// must only ever see what an x86 cpu would show it, the state between two instructions. In translated code this is the case
++// at the first native instruction of each x86 instruction and at the way out of a block. Anywhere else the signal waits:
++//  - in the middle of an instruction, the thread goes on in a private copy of the block that has a trap at all those places
++//  - in one of our own functions, until it is done: the interpreter and everything that holds a lock are critical sections,
++//    and translated code has a trap behind the calls to its helper functions
++// Then the signal is given back to the kernel, which delivers it again as soon as the signal mask allows it.
++
++// Those are the answer to something the thread itself did, and cannot wait
+ static int is_signal_deferrable(int sig)
+ {
+     switch (sig) {
+@@ -274,28 +299,101 @@ static int is_signal_deferrable(int sig)
+     }
+     return 1;
+ }
++static int is_signal_forced(int sig, const siginfo_t* info)
++{
++    return !is_signal_deferrable(sig) || (info && info->si_code>0 && (sig==X64_SIGFPE || sig==X64_SIGTRAP || sig==X64_SIGSYS));
++}
+ 
+-int defer_signal(x64emu_t* emu, int signum, siginfo_t* info)
++// all signals that can wait
++static sigset_t* deferrable_signals(sigset_t* set)
+ {
+-    if (!emu || signum < 0 || signum > MAX_SIGNAL || !is_signal_deferrable(signum) || emu->critical_section <= 0)
+-        return 0;
++    static const int forced[] = {SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE, SIGTRAP, SIGSYS};
++    sigfillset(set);
++    for(int i=0; i<sizeof(forced)/sizeof(forced[0]); ++i)
++        sigdelset(set, forced[i]);
++    return set;
++}
+ 
++// A fault does not wait: when its signal is blocked, the kernel ends the process. A program expects that for its own faults only.
++// It cannot know about the ones that Box64 makes and handles itself, so those signals always stay open
++static void keep_faults_open(void* set)
++{
++    static const int faults[] = {SIGILL, SIGBUS, SIGSEGV};
++    for(int i=0; i<sizeof(faults)/sizeof(faults[0]); ++i)
++        ((uint8_t*)set)[(faults[i]-1)/8] &= ~(1<<((faults[i]-1)%8));
++}
++EXPORT int my_sigprocmask(x64emu_t* emu, int how, const sigset_t* set, sigset_t* old)
++{
++    (void)emu;
++    sigset_t open;
++    if(set && how!=SIG_UNBLOCK) {
++        open = *set;
++        keep_faults_open(&open);
++        set = &open;
++    }
++    return sigprocmask(how, set, old);
++}
++EXPORT int my_pthread_sigmask(x64emu_t* emu, int how, const sigset_t* set, sigset_t* old)
++{
++    (void)emu;
++    sigset_t open;
++    if(set && how!=SIG_UNBLOCK) {
++        open = *set;
++        keep_faults_open(&open);
++        set = &open;
++    }
++    return pthread_sigmask(how, set, old);
++}
++EXPORT int my_sigsuspend(x64emu_t* emu, const sigset_t* set)
++{
++    (void)emu;
++    sigset_t open = *set;
++    keep_faults_open(&open);
++    return sigsuspend(&open);
++}
++long my_syscall_rt_sigprocmask(int how, const void* set, void* old, size_t size)
++{
++    uint64_t open;
++    if(set && how!=SIG_UNBLOCK && size==sizeof(open)) {
++        memcpy(&open, set, sizeof(open));
++        keep_faults_open(&open);
++        set = &open;
++    }
++    return syscall(__NR_rt_sigprocmask, how, set, old, size);
++}
++
++static void defer_signal(x64emu_t* emu, int signum, const siginfo_t* info)
++{
+     if (info)
+         emu->deferred_siginfo[signum] = *info;
+     else
+         memset(&emu->deferred_siginfo[signum], 0, sizeof(emu->deferred_siginfo[signum]));
+-    emu->deferred_siginfo[signum].si_signo = signum;
+     if (!emu->deferred_signal_pending[signum])
+         ++emu->deferred_signal_count;
+     emu->deferred_signal_pending[signum] = 1;
+-    return 1;
+ }
+ 
+-void cancel_deferred_signal_processing(x64emu_t* emu)
++static void release_deferred_signals(x64emu_t* emu)
+ {
+-    if (!emu) return;
+-    emu->critical_section = 0;
+-    emu->deferred_signal_processing = 0;
++    int saved_errno = errno;
++    for (int sig = 1; sig <= MAX_SIGNAL && emu->deferred_signal_count; ++sig) {
++        if (!emu->deferred_signal_pending[sig])
++            continue;
++        siginfo_t info = emu->deferred_siginfo[sig];
++        emu->deferred_signal_pending[sig] = 0;
++        --emu->deferred_signal_count;
++        info.si_signo = signal_from_x64(sig);
++        if(syscall(SYS_rt_tgsigqueueinfo, getpid(), GetTID(), info.si_signo, &info)<0)
++            syscall(SYS_tgkill, getpid(), GetTID(), info.si_signo);
++    }
++    errno = saved_errno;
++}
++
++// Call this when a reason to wait is gone
++void offer_deferred_signals(x64emu_t* emu)
++{
++    if (emu->deferred_signal_count && emu->critical_section<=0 && !emu->in_helper && !emu->step.active)
++        release_deferred_signals(emu);
+ }
+ 
+ void enter_critical_section()
+@@ -309,30 +407,239 @@ void leave_critical_section()
+     x64emu_t* emu = thread_get_emu_no_create();
+     if (!emu || emu->critical_section <= 0)
+         return;
+-    if (--emu->critical_section || !emu->deferred_signal_count || emu->deferred_signal_processing)
+-        return;
++    if (!--emu->critical_section)
++        offer_deferred_signals(emu);
++}
++
++// The program goes on somewhere else, so whatever was running before is over. EmuRun offers the signals that are left
++void cancel_deferred_signal_processing(x64emu_t* emu)
++{
++    if (!emu) return;
++    emu->critical_section = 0;
++    emu->in_helper = 0;
++    emu->step.active = 0;
++}
++
++#if defined(DYNAREC) && defined(ARM64)
++void arm64_next_saved(void);
++void arm64_next_invalid_saved(void);
++void arm64_epilog_saved(void);
++void arm64_hash_end(void);
++
++#define STEP_TRAP       0xb0c5      // UDF with this number
++#define OP_NOP          0xd503201f
++#define OP_BLR_X16      0xd63f0200  // a call in which the program itself may wait, see call_c and call_n
++#define IS_WAY_OUT(op)  (((op)&0xfffffc1f)==0xd61f0000 || ((op)&0xfffffc1f)==0xd65f0000)    // BR, RET
++
++static dynablock_t leaving = {0};   // stands for "not in a block any more, but the registers are not in emu yet"
++
++// The x86 instruction whose code starts exactly here, or 0
++static uintptr_t instruction_at(dynablock_t* db, uintptr_t pc)
++{
++    uintptr_t x64addr = (uintptr_t)db->x64_addr;
++    uintptr_t addr = (uintptr_t)db->block + db->prefixsize;
++    for(int i=0; (db->instsize[i].x64 || db->instsize[i].nat) && addr<=pc; ) {
++        int x64sz = 0;
++        int sz = 0;
++        do {
++            x64sz += db->instsize[i].x64;
++            sz += db->instsize[i].nat * 4;
++            ++i;
++        } while ((db->instsize[i - 1].x64 == 15) || (db->instsize[i - 1].nat == 15));
++        if(sz && addr==pc)
++            return x64addr;
++        addr += sz;
++        x64addr += x64sz;
++    }
++    return 0;
++}
++
++// Makes a copy of a block that stops at all places where the program can be interrupted
++static int copy_block(step_t* step, dynablock_t* db)
++{
++    uintptr_t start = (uintptr_t)db->actual_block;
++    size_t size = (uintptr_t)db->instsize - start;  // the code, its constants and the jmpnext stub. It is all relative
++    size_t offset = start&63;
++    if(offset+size > step->mem_size) {
++        if(step->mem)
++            InternalMunmap(step->mem, step->mem_size);
++        step->mem_size = (offset+size+0xffff)&~0xffffLL;
++        step->mem = InternalMmap(NULL, step->mem_size, PROT_READ|PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
++        if(step->mem==MAP_FAILED) {
++            step->mem = NULL;
++            step->mem_size = 0;
++            return 0;
++        }
++    }
++    step->original = start;
++    step->code = (uintptr_t)step->mem + offset;
++    step->size = size;
++    memcpy((void*)step->code, (void*)start, size);
++    uintptr_t delta = step->code - start;
++    uint32_t* code = (uint32_t*)((uintptr_t)db->block + delta);
++    for(size_t i=0; i<db->native_size/4; ++i)
++        if(IS_WAY_OUT(code[i]) || code[i]==OP_BLR_X16)
++            code[i] = STEP_TRAP;
++        else if(code[i]==HELPER_TRAP)
++            code[i] = OP_NOP;
++    for(int i=0; i<db->sep_size; ++i)   // there is an address in the code before those
++        memcpy((void*)code + db->sep[i].nat_offs - sizeof(void*), db->block + db->sep[i].nat_offs - sizeof(void*), sizeof(void*));
++    uint32_t* inst = (uint32_t*)((void*)code + db->prefixsize);
++    for(int i=0; db->instsize[i].x64 || db->instsize[i].nat; ) {
++        int sz = 0;
++        do {
++            sz += db->instsize[i].nat;
++            ++i;
++        } while ((db->instsize[i - 1].x64 == 15) || (db->instsize[i - 1].nat == 15));
++        if(sz)
++            *inst = STEP_TRAP;
++        inst += sz;
++    }
++    uint32_t* stub = (uint32_t*)((uintptr_t)db->jmpnext + delta);
++    for(int i=0; i<2; ++i)
++        if(IS_WAY_OUT(stub[i]))
++            stub[i] = STEP_TRAP;
++    ClearCache((void*)step->code, size);
++    return 1;
++}
+ 
+-    emu->deferred_signal_processing = 1;
+-    while (emu->deferred_signal_count) {
+-        int handled = 0;
+-        for (int sig = 1; sig <= MAX_SIGNAL; ++sig) {
+-            if (!emu->deferred_signal_pending[sig])
+-                continue;
+-            siginfo_t info = emu->deferred_siginfo[sig];
+-            emu->deferred_signal_pending[sig] = 0;
+-            --emu->deferred_signal_count;
+-            handled = 1;
+-            my_sigactionhandler_oldcode(emu, sig, 0, &info, NULL, NULL, NULL, R_RIP);
++#define BETWEEN(A, B) (pc>=(uintptr_t)(A) && pc<(uintptr_t)(B))
++// Can the program be interrupted right here? If so, *pdb and *x64pc say where it is (no *pdb: all registers are in emu).
++// If not, the signal has to wait, and the thread is on its way to a place where it can.
++static int can_interrupt(x64emu_t* emu, ucontext_t* p, dynablock_t** pdb, uintptr_t* x64pc)
++{
++    *pdb = NULL;
++    if(emu->critical_section>0 || emu->in_helper || emu->step.active)
++        return 0;
++    uintptr_t pc = CONTEXT_PC(p);
++    dynablock_t* db = NULL;
++    int left = BETWEEN(arm64_next, arm64_next_saved) || BETWEEN(arm64_next_invalid, arm64_next_invalid_saved) || BETWEEN(arm64_epilog, arm64_epilog_saved);
++    int called = BETWEEN(arm64_crc, arm64_hash_end);    // translated code calls those two without a note, and the one for the flags
++    if(!left && !called) {
++        db = FindDynablockFromNativeAddress((void*)pc);
++        if(!db)
++            return 1;
++        uint32_t op = *(uint32_t*)pc;
++        if(db->isize && pc==(uintptr_t)db->block) {
++            // nothing is cached at the start of a block. xRIP can be old here, when a loop of the block came back to it
++            *pdb = &leaving;
++            *x64pc = (uintptr_t)db->x64_addr;
++            return 1;
+         }
+-        if (!handled) {
+-            emu->deferred_signal_count = 0;
+-            break;
++        if(BETWEEN(db->jmpnext, db->jmpnext+2*sizeof(uint32_t)) || (db->isize && IS_WAY_OUT(op)))
++            left = 1;
++        else if(!db->isize)
++            called = 1;
++        else if(op==OP_BLR_X16)
++            return 1;   // same as being in that function already
++        else if((*x64pc = instruction_at(db, pc))) {
++            *pdb = db;
++            return 1;
+         }
+     }
+-    emu->deferred_signal_processing = 0;
++    if(left) {
++        *pdb = &leaving;
++        *x64pc = CONTEXT_REG(p, xRIP);
++        return 1;
++    }
++    if(called)
++        db = FindDynablockFromNativeAddress((void*)CONTEXT_REG(p, xLR));
++    if(!db || !db->isize)
++        return 1;
++    if(BOX64ENV(dynarec_callret) || !copy_block(&emu->step, db)) {
++        *pdb = db;
++        *x64pc = getX64Address(db, called?CONTEXT_REG(p, xLR):pc);
++        return 1;
++    }
++    emu->step.active = 1;
++    if(called)
++        CONTEXT_REG(p, xLR) += emu->step.code - emu->step.original;
++    else
++        CONTEXT_PC(p) = pc + (emu->step.code - emu->step.original);
++    return 0;
++}
++
++// Is this fault only the end of a wait? A real one in a copy of a block is moved to the block itself.
++static int end_of_wait(x64emu_t* emu, int sig, ucontext_t* p)
++{
++    uintptr_t pc = CONTEXT_PC(p);
++    if(emu->step.active && BETWEEN(emu->step.code, emu->step.code+emu->step.size)) {
++        CONTEXT_PC(p) = pc - (emu->step.code - emu->step.original);
++        emu->step.active = 0;
++        release_deferred_signals(emu);  // they come when this handler is done
++        return sig==X64_SIGILL;
++    }
++    if(sig==X64_SIGILL && *(uint32_t*)pc==HELPER_TRAP) {
++        CONTEXT_PC(p) = pc + 4;
++        offer_deferred_signals(emu);
++        return 1;
++    }
++    return 0;
++}
++#undef BETWEEN
++#endif
++
++#ifdef ARM64
++static int opcode_is_write(uint32_t op)
++{
++    if((op&0xffffffe0)==0xd50b7420) return 1;       // DC ZVA
++    if((op&0x0a000000)!=0x08000000) return 0;       // neither load nor store
++    if((op&0x3b000000)==0x18000000) return 0;       // LDR literal
++    if((op&0x3ffffc00)==0x38bfc000) return 0;       // LDAPR
++    if((op&0x3f200c00)==0x38200000) return 1;       // LDADD, SWP and the like
++    if((op&0x3fa07c00)==0x08a07c00 || (op&0xbfa07c00)==0x08207c00) return 1;    // CAS, CASP
++    if((op&0x3e000000)==0x38000000) return !(op&0x00c00000);    // one general register
++    return !(op&0x00400000);                        // all the others have a bit for "load"
++}
++#endif
++// Was the faulting access a write? The kernel stores the answer (ESR_EL1.WnR) in the signal frame, so there is no need to guess it
++// from the x86 opcode. QEMU does not, but there the instruction can be read. Returns -1 if neither is possible.
++static int host_fault_is_write(const ucontext_t* p, const siginfo_t* info)
++{
++    #ifdef ARM64
++    if(!p) return -1;
++    const uint8_t* r = (const uint8_t*)p->uc_mcontext.__reserved;
++    size_t off = 0;
++    while(off + 16 <= sizeof(p->uc_mcontext.__reserved)) {
++        uint32_t magic = *(const uint32_t*)(r+off), size = *(const uint32_t*)(r+off+4);
++        if(!magic || size<16) break;
++        if(magic==0x45535201) { // ESR_MAGIC
++            uint64_t esr = *(const uint64_t*)(r+off+8);
++            uint32_t ec = (esr>>26)&0x3f;
++            return (ec==0x24 || ec==0x25) ? (int)((esr>>6)&1) : -1;  // data aborts only
++        }
++        off += size;
++    }
++    if((uintptr_t)info->si_addr!=p->uc_mcontext.pc)
++        return opcode_is_write(*(const uint32_t*)p->uc_mcontext.pc);
++    #endif
++    return -1;
+ }
+ 
+-int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, siginfo_t* info, void * ucntx, int* old_code, void* cur_db)
++// everything about the x87, mmx, sse and avx registers in emu
++typedef struct fpu_state_s {
++    uint8_t regs[offsetof(x64emu_t, old_ip) - offsetof(x64emu_t, xmm)];
++} fpu_state_t;
++static void save_fpu(fpu_state_t* fpu, const x64emu_t* emu)
++{
++    memcpy(fpu, emu->xmm, sizeof(fpu_state_t));
++}
++static void restore_fpu(x64emu_t* emu, const fpu_state_t* fpu)
++{
++    memcpy(emu->xmm, fpu, sizeof(fpu_state_t));
++}
++#define XSTATE_SIZE (512+64+16*16)
++// which of x87, sse and avx differ
++static int xstate_changes(const uint8_t* a, const uint8_t* b)
++{
++    #define GO(A, B) (memcmp(a+(A), b+(A), (B)-(A))!=0)
++    if(GO(512, 512+64)) return 0b111;   // the header says which of them are to be cleared
++    return GO(0, 160) | (GO(160, 160+16*16)<<1) | (GO(512+64, XSTATE_SIZE)<<2);
++    #undef GO
++}
++
++// mask: the signals that will be blocked after the handler
++int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, siginfo_t* info, void * ucntx, int* old_code, void* cur_db, sigset_t* mask)
+ {
+     int Locks = unlockMutex();
+     int log_minimum = (BOX64ENV(showsegv))?LOG_NONE:LOG_DEBUG;
+@@ -372,7 +679,7 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
+ 
+     // TODO: do I need to really setup 2 stack frame? That doesn't seems right!
+     // setup stack frame
+-    frame -= 512+64+16*16;
++    frame -= XSTATE_SIZE;
+     void* xstate = (void*)frame;
+     frame -= sizeof(siginfo_t);
+     siginfo_t* info2 = (siginfo_t*)frame;
+@@ -384,11 +691,18 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
+     emu2mctx(&sigcontext->uc_mcontext, emu);
+     // get FloatPoint status
+     sigcontext->uc_mcontext.fpregs = xstate;//(struct x64_libc_fpstate*)&sigcontext->xstate;
++    memset(xstate, 0, XSTATE_SIZE);
+     fpu_xsave_mask(emu, xstate, 0, 0b111);
+     memcpy(&sigcontext->xstate, xstate, sizeof(sigcontext->xstate));
+     ((struct x64_fpstate*)xstate)->res[12] = 0x46505853;   // magic number to signal an XSTATE type of fpregs
+     ((struct x64_fpstate*)xstate)->res[13] = 0; // offset to xstate after this?
++    // the handler works with the same registers, and it can change what it got
++    fpu_state_t fpu;
++    uint8_t xstate_copy[XSTATE_SIZE];
++    save_fpu(&fpu, emu);
++    memcpy(xstate_copy, xstate, XSTATE_SIZE);
+     // get signal mask
++    memcpy(&sigcontext->uc_sigmask, mask, sizeof(uint64_t));
+ 
+     if(new_ss) {
+         sigcontext->uc_stack.ss_sp = new_ss->ss_sp;
+@@ -458,7 +772,10 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
+         } else {
+             sigcontext->uc_mcontext.gregs[X64_TRAPNO] = 14;
+             sigcontext->uc_mcontext.gregs[X64_ERR] = 4|((sysmapped && !(real_prot&PROT_READ))?0:1);
+-            if(write_opcode(sigcontext->uc_mcontext.gregs[X64_RIP], (uintptr_t)pc, (R_CS==0x23)))
++            int is_write = host_fault_is_write((const ucontext_t*)ucntx, info);
++            if(is_write<0)
++                is_write = write_opcode(sigcontext->uc_mcontext.gregs[X64_RIP], (uintptr_t)pc, (R_CS==0x23));
++            if(is_write)
+                 sigcontext->uc_mcontext.gregs[X64_ERR] |= 2;
+         }
+         if(info->si_code == SEGV_ACCERR && old_code)
+@@ -565,14 +882,27 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
+     #undef GO
+     emu->eflags.x64 = old_eflags;
+ 
+-    if(memcmp(sigcontext, &sigcontext_copy, sizeof(x64_ucontext_t))) {
++    if(memcmp(&sigcontext->uc_sigmask, mask, sizeof(uint64_t))) {
++        memcpy(mask, &sigcontext->uc_sigmask, sizeof(uint64_t));
++        keep_faults_open(mask);
++        if(p)
++            memcpy(&p->uc_sigmask, mask, sizeof(uint64_t));
++        memcpy(&sigcontext_copy.uc_sigmask, &sigcontext->uc_sigmask, sizeof(uint64_t));
++    }
++    int changes = xstate_changes(xstate, xstate_copy);
++    restore_fpu(emu, &fpu);
++    if((db && changes) || memcmp(sigcontext, &sigcontext_copy, sizeof(x64_ucontext_t))) {
++        if(changes)
++            fpu_xrstor_mask(emu, xstate, 0, changes);
+         #if defined(DYNAREC)
+         if(db || emu->jmpbuf)
+             mctx2emu(emu, &sigcontext->uc_mcontext);
+         if(db && !ACCESS_FLAG(F_TF)) {
+             // if signal was inside a dynablock, just mirror all the new regs in the right place to simple run native_next
+-            mctx2emu(emu, &sigcontext->uc_mcontext);
+             copyEmu2USignalCTXreg(p, emu, native_next);
++            #ifdef ARM64
++            p->uc_mcontext.sp = CONTEXT_REG(p, xSavedSP) - 16;  // in case something was on the stack
++            #endif
+             printf_log((sig==10)?LOG_DEBUG:log_minimum, "Context has been changed in Sigactionhanlder, jumping to native_next from DynaBlock at %p, RSP=%p\n", (void*)R_RIP, (void*)R_RSP);
+             return 1;
+         }
+@@ -601,6 +931,7 @@ int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, sigin
+             dynablock_leave_runtime((dynablock_t*)cur_db);
+             #endif
+             cancel_deferred_signal_processing(emu);
++            emu->jmp_mask = *mask;
+             #ifdef ANDROID
+             siglongjmp(*emu->jmpbuf, skip);
+             #else
+@@ -684,17 +1015,10 @@ void my_sigactionhandler_oldcode(x64emu_t* emu, int32_t sig, int simple, siginfo
+     multiuint_t old_op1;
+     multiuint_t old_op2;
+     multiuint_t old_res;
+-    sse_regs_t old_xmm[16];
+-    sse_regs_t old_ymm[16];
+-    mmx87_regs_t old_mmx[8];
+-    mmx87_regs_t old_x87[8];
+-    uint32_t old_top = emu->top;
++    fpu_state_t old_fpu;
+     uint16_t old_segs[6];
+     uintptr_t old_segs_offs[6];
+-    memcpy(old_xmm, emu->xmm, sizeof(old_xmm));
+-    memcpy(old_ymm, emu->ymm, sizeof(old_ymm));
+-    memcpy(old_mmx, emu->mmx, sizeof(old_mmx));
+-    memcpy(old_x87, emu->x87, sizeof(old_x87));
++    save_fpu(&old_fpu, emu);
+     memcpy(old_segs, emu->segs, sizeof(old_segs));
+     memcpy(old_segs_offs, emu->segs_offs, sizeof(old_segs_offs));
+     #define GO(A) old_##A = emu->A
+@@ -709,18 +1033,32 @@ void my_sigactionhandler_oldcode(x64emu_t* emu, int32_t sig, int simple, siginfo
+     if(db && ucntx) {
+         void * pc =(void*)CONTEXT_PC((ucontext_t*)ucntx);
+         copyUCTXreg2Emu(emu, ucntx, x64pc);
+-        adjustregs(emu, pc);
+-        if(db && db->arch_size)
++        if(!is_signal_deferrable(sig))
++            adjustregs(emu, pc);    // a fault is in the middle of an instruction
++        #ifdef ARM64
++        if(db!=&leaving)
++        #endif
+             ARCH_ADJUST(db, emu, ucntx, x64pc);
+     }
+     #endif
++    CHECK_FLAGS(emu);   // the handler gets to see the flags
++    sigset_t mask;
++    if(ucntx)
++        mask = ((ucontext_t*)ucntx)->uc_sigmask;
++    else {
++        // no signal of the kernel: the program did something that gives one on x86, where the others would be blocked now
++        sigset_t others;
++        pthread_sigmask(SIG_BLOCK, deferrable_signals(&others), &mask);
++    }
+     int direct_ret = 0;
+     #ifdef BOX32
+     if(box64_is32bits) {
+-        direct_ret = my_sigactionhandler_oldcode_32(emu, sig, simple, info, ucntx, old_code, cur_db);
++        direct_ret = my_sigactionhandler_oldcode_32(emu, sig, simple, info, ucntx, old_code, cur_db, &mask);
+     } else
+     #endif
+-    direct_ret = my_sigactionhandler_oldcode_64(emu, sig, simple, info, ucntx, old_code, cur_db);
++    direct_ret = my_sigactionhandler_oldcode_64(emu, sig, simple, info, ucntx, old_code, cur_db, &mask);
++    if(!ucntx)
++        pthread_sigmask(SIG_SETMASK, &mask, NULL);
+     if(direct_ret)
+         return;
+     #define GO(A) R_##A = old_##A
+@@ -749,13 +1087,9 @@ void my_sigactionhandler_oldcode(x64emu_t* emu, int32_t sig, int simple, siginfo
+     GO(op2);
+     GO(res);
+     #undef GO
+-    memcpy(emu->xmm, old_xmm, sizeof(old_xmm));
+-    memcpy(emu->ymm, old_ymm, sizeof(old_ymm));
+-    memcpy(emu->mmx, old_mmx, sizeof(old_mmx));
+-    memcpy(emu->x87, old_x87, sizeof(old_x87));
++    restore_fpu(emu, &old_fpu);
+     memcpy(emu->segs, old_segs, sizeof(old_segs));
+     memcpy(emu->segs_offs, old_segs_offs, sizeof(old_segs_offs));
+-    emu->top = old_top;
+ }
+ 
+ extern void* current_helper;
+@@ -790,6 +1124,10 @@ void my_box64signalhandler(int32_t sig, siginfo_t* info, void * ucntx)
+     void* addr = (void*)info->si_addr;  // address that triggered the issue
+     void* rsp = NULL;
+     x64emu_t* emu = thread_get_emu();
++    #if defined(DYNAREC) && defined(ARM64)
++    if(emu && end_of_wait(emu, sig, p))
++        return;
++    #endif
+     int tid = GetTID();
+ #ifdef __aarch64__
+     void * pc = (void*)p->uc_mcontext.pc;
+@@ -912,8 +1250,7 @@ void my_box64signalhandler(int32_t sig, siginfo_t* info, void * ucntx)
+                     // only copy as it's a return address, so there is just the "epilog" to mimic here on "ret" type. "loop" type need everything
+                     if(type_callret) {
+                         adjustregs(emu, pc);
+-                        if(db && db->arch_size)
+-                            ARCH_ADJUST(db, emu, p, x64pc);
++                        ARCH_ADJUST(db, emu, p, x64pc);
+                     }
+                     dynarec_log(LOG_INFO, "Dynablock (%p, x64addr=%p) %s, getting out at %s %p (%p)!\n", db, db->x64_addr, is_hotpage?"in HotPage":"dirty", getAddrFunctionName(R_RIP), (void*)R_RIP, type_callret?"self-loop":"ret from callret", (void*)addr);
+                     emu->test.clean = 0;
+@@ -963,8 +1300,7 @@ else dynarec_log(LOG_INFO, "SIGILL at %p/%p for Dynablock (%p, x64addr=%p) with
+             uintptr_t x64pc = getX64Address(db, (uintptr_t)pc);
+             copyUCTXreg2Emu(emu, p, x64pc);
+             adjustregs(emu, pc);
+-            if(db && db->arch_size)
+-                ARCH_ADJUST(db, emu, p, x64pc);
++            ARCH_ADJUST(db, emu, p, x64pc);
+             int autosmc = (addr>=db->x64_addr && addr<(db->x64_addr+db->x64_size));
+             if(autosmc && BOX64ENV(dynarec_dirty)) {
+                 // check if current block should be cut there
+@@ -1324,20 +1660,36 @@ dynarec_log(/*LOG_DEBUG*/LOG_INFO, "%04d|Repeated SIGSEGV with Access error on %
+ 
+ void my_sigactionhandler(int32_t sig, siginfo_t* info, void * ucntx)
+ {
++    int saved_errno = errno;
+     sig = signal_to_x64(sig);
+     x64emu_t* emu = thread_get_emu_no_create();
+-    if (defer_signal(emu, sig, info))
+-        return;
+     void* pc = NULL;
+     #ifdef DYNAREC
+     ucontext_t *p = (ucontext_t *)ucntx;
+     pc = (void*)CONTEXT_PC(p);
+     #endif
+-    dynablock_t* db = FindDynablockFromNativeAddress(pc);
++    dynablock_t* db = NULL;
++    uintptr_t x64pc = 0;
++    int forced = is_signal_forced(sig, info);
++    #if defined(DYNAREC) && defined(ARM64)
++    int wait = emu && !forced && !can_interrupt(emu, p, &db, &x64pc);
++    #else
++    int wait = emu && !forced && emu->critical_section>0;
++    forced = 1;
++    #endif
++    if(wait) {
++        defer_signal(emu, sig, info);
++        errno = saved_errno;
++        return;
++    }
+     if (!emu) emu = thread_get_emu();
+-    uintptr_t x64pc = R_RIP;
+-    if(db)
+-        x64pc = getX64Address(db, (uintptr_t)pc);
++    if(forced) {
++        db = FindDynablockFromNativeAddress(pc);
++        if(db)
++            x64pc = getX64Address(db, (uintptr_t)pc);
++    }
++    if(!db)
++        x64pc = R_RIP;
+     #ifdef DYNAREC
+     if(db && !x64pc) {
+         printf_log(LOG_INFO, "Warning, ingnoring incoherent dynablock found for address %p (opcode=%x). db=%p(x64_addr=%p-%p, block:%p-%p)\n", pc, *(uint32_t*)pc, db, (void*)db->x64_addr, (void*)db->x64_addr+db->x64_size, db->actual_block, db->actual_block+db->size);
+@@ -1353,6 +1705,7 @@ void my_sigactionhandler(int32_t sig, siginfo_t* info, void * ucntx)
+         #endif
+     }
+     my_sigactionhandler_oldcode(emu, sig, 0, info, ucntx, NULL, db, x64pc);
++    errno = saved_errno;
+ }
+ #define MY_SIGHANDLER ((signum==X64_SIGSEGV || signum==X64_SIGBUS || signum==X64_SIGILL || signum==X64_SIGABRT)?my_box64signalhandler:my_sigactionhandler)
+ EXPORT sighandler_t my_signal(x64emu_t* emu, int signum, sighandler_t handler)
+@@ -1404,6 +1757,7 @@ int EXPORT my_sigaction(x64emu_t* emu, int signum, const x64_sigaction_t *act, x
+     uintptr_t old_handler = my_context->signals[signum];
+     if(act) {
+         newact.sa_mask = act->sa_mask;
++        keep_faults_open(&newact.sa_mask);
+         newact.sa_flags = act->sa_flags&~0x04000000;  // No sa_restorer...
+         if(act->sa_flags&0x04) {
+             my_context->signals[signum] = (uintptr_t)act->_u._sa_sigaction;
+@@ -1461,6 +1815,7 @@ int EXPORT my_syscall_rt_sigaction(x64emu_t* emu, int signum, const x64_sigactio
+         if(act) {
+             printf_log(LOG_DEBUG, " New (kernel) action flags=0x%x mask=0x%lx\n", act->sa_flags, *(uint64_t*)&act->sa_mask);
+             memcpy(&newact.sa_mask, &act->sa_mask, (sigsetsize>16)?16:sigsetsize);
++            keep_faults_open(&newact.sa_mask);
+             newact.sa_flags = act->sa_flags&~0x04000000;  // No sa_restorer...
+             if(act->sa_flags&0x04) {
+                 my_context->signals[signum] = (uintptr_t)act->_u._sa_sigaction;
+@@ -1505,6 +1860,7 @@ int EXPORT my_syscall_rt_sigaction(x64emu_t* emu, int signum, const x64_sigactio
+         if(act) {
+             printf_log(LOG_DEBUG, " New action for signal #%d flags=0x%x mask=0x%lx\n", signum, act->sa_flags, *(uint64_t*)&act->sa_mask);
+             newact.sa_mask = act->sa_mask;
++            keep_faults_open(&newact.sa_mask);
+             newact.sa_flags = act->sa_flags&~0x04000000;  // No sa_restorer...
+             if(act->sa_flags&0x04) {
+                 if(act->_u._sa_handler!=NULL && act->_u._sa_handler!=(sighandler_t)1) {
+@@ -1641,7 +1997,7 @@ EXPORT int my_setcontext(x64emu_t* emu, void* ucp)
+     fpu_loadenv(emu, (void*)u->uc_mcontext.fpregs, 1);
+     emu->mxcsr.x32 = *(uint32_t*)(ucp + 432);
+     // set signal mask
+-    sigprocmask(SIG_SETMASK, (sigset_t*)&u->uc_sigmask, NULL);
++    my_syscall_rt_sigprocmask(SIG_SETMASK, &u->uc_sigmask, NULL, sizeof(uint64_t));
+     errno = 0;
+ 
+     return R_EAX;
+@@ -1761,6 +2117,7 @@ void init_signal_helper(box64context_t* context)
+         context->signals[i] = 0;    // SIG_DFL
+     }
+     struct sigaction action = {0};
++    deferrable_signals(&action.sa_mask);    // they come when the fault is dealt with
+     action.sa_flags = SA_SIGINFO | SA_RESTART | SA_NODEFER;
+     action.sa_sigaction = my_box64signalhandler;
+     sigaction(SIGSEGV, &action, NULL);
+diff --git a/src/libtools/sigtools.c b/src/libtools/sigtools.c
+index 8528aea..3bd733e 100644
+--- a/src/libtools/sigtools.c
++++ b/src/libtools/sigtools.c
+@@ -19,6 +19,7 @@
+ #include "threads.h"
+ #include "signal_private.h"
+ #include "custommem.h"
++#include <sched.h>
+ #include "khash.h"
+ 
+ KHASH_SET_INIT_INT64(unaligned)
+@@ -114,10 +115,19 @@ if(BOX64ENV(showsegv)) printf_log(LOG_INFO, "Marked db %p as dirty, and address
+ #include "dynarec/rv64/rv64_printer.h"
+ #endif
+ #endif
++#ifdef ARM64
++static char unaligned_lock = 0;
++static void lock_unaligned() { while(__atomic_test_and_set(&unaligned_lock, __ATOMIC_ACQUIRE)) sched_yield(); }
++static void unlock_unaligned() { __atomic_clear(&unaligned_lock, __ATOMIC_RELEASE); }
++#endif
+ int sigbus_specialcases(siginfo_t* info, void * ucntx, void* pc, void* _fpsimd, dynablock_t* db, uintptr_t x64pc, int is32bits)
+ {
+     if((uintptr_t)pc<0x10000)
+         return 0;
++#if defined(DYNAREC) && defined(ARM64)
++    if(db && !((uintptr_t)pc&3) && order_unaligned((uint32_t*)pc))
++        return 1;
++#endif
+ #ifdef DYNAREC
+     if(ARCH_UNALIGNED(db, x64pc))
+         /*return*/ mark_db_unaligned(db, x64pc);    // don't force an exit for now
+@@ -426,6 +436,63 @@ int sigbus_specialcases(siginfo_t* info, void * ucntx, void* pc, void* _fpsimd,
+         p->uc_mcontext.pc+=4;   // go to next opcode
+         return 1;
+     }
++    if((opcode&0b00111111001000000000110000000000)==0b00111000001000000000000000000000 && ((opcode>>12)&0b1111)<=0b1000) {
++        // this is LDADD, LDCLR, LDEOR, LDSET, LD[SU]MAX, LD[SU]MIN or SWP
++        int size = 1<<((opcode>>30)&3);
++        int val = (opcode>>16)&31;
++        int op = (opcode>>12)&0b1111;
++        int src = (opcode>>5)&31;
++        int dest = opcode&31;
++        volatile uint8_t* addr = (void*)((src==31)?p->uc_mcontext.sp:p->uc_mcontext.regs[src]);
++        if(is32bits) addr = (uint8_t*)(((uintptr_t)addr)&0xffffffff);
++        uint64_t mask = (size==8)?0xffffffffffffffffULL:((1ULL<<(size*8))-1);
++        uint64_t sign = 1ULL<<(size*8-1);
++        uint64_t value = ((val==31)?0:p->uc_mcontext.regs[val])&mask;
++        uint64_t old = 0;
++        lock_unaligned();   // atomic for all who get here, that's the best that can be done
++        for(int i=0; i<size; ++i)
++            old |= ((uint64_t)addr[i]) << (i*8);
++        switch(op) {
++            case 0b0000: value += old; break;
++            case 0b0001: value = old&~value; break;
++            case 0b0010: value ^= old; break;
++            case 0b0011: value |= old; break;
++            case 0b0100: value = ((old^sign)>(value^sign))?old:value; break;
++            case 0b0101: value = ((old^sign)<(value^sign))?old:value; break;
++            case 0b0110: value = (old>value)?old:value; break;
++            case 0b0111: value = (old<value)?old:value; break;
++        }
++        for(int i=0; i<size; ++i)
++            addr[i] = (value>>(i*8))&0xff;
++        unlock_unaligned();
++        if(dest!=31)
++            p->uc_mcontext.regs[dest] = old;
++        p->uc_mcontext.pc+=4;   // go to next opcode
++        return 1;
++    }
++    if((opcode&0b00111111101000000111110000000000)==0b00001000101000000111110000000000) {
++        // this is CAS
++        int size = 1<<((opcode>>30)&3);
++        int cmp = (opcode>>16)&31;
++        int src = (opcode>>5)&31;
++        int val = opcode&31;
++        volatile uint8_t* addr = (void*)((src==31)?p->uc_mcontext.sp:p->uc_mcontext.regs[src]);
++        if(is32bits) addr = (uint8_t*)(((uintptr_t)addr)&0xffffffff);
++        uint64_t mask = (size==8)?0xffffffffffffffffULL:((1ULL<<(size*8))-1);
++        uint64_t value = (val==31)?0:p->uc_mcontext.regs[val];
++        uint64_t old = 0;
++        lock_unaligned();
++        for(int i=0; i<size; ++i)
++            old |= ((uint64_t)addr[i]) << (i*8);
++        if(old==(((cmp==31)?0:p->uc_mcontext.regs[cmp])&mask))
++            for(int i=0; i<size; ++i)
++                addr[i] = (value>>(i*8))&0xff;
++        unlock_unaligned();
++        if(cmp!=31)
++            p->uc_mcontext.regs[cmp] = old;
++        p->uc_mcontext.pc+=4;   // go to next opcode
++        return 1;
++    }
+     if((opcode&0b10111111111000000000110000000000) == 0b10111000010000000000010000000000) {
+         // this is a LDR postoffset
+         int size = 1<<((opcode>>30)&3);
+@@ -818,6 +885,7 @@ void mctx2emu(x64emu_t* emu, x64_mcontext_t* ctx)
+     emu->ip.q[0]=ctx->gregs[X64_RIP];
+     // flags
+     emu->eflags.x64=ctx->gregs[X64_EFL];
++    emu->df = d_none;
+     // get segments
+     uint16_t seg;
+     seg = (ctx->gregs[X64_CSGSFS] >> 0)&0xffff;
+diff --git a/src/libtools/syscall_user_dispatch.c b/src/libtools/syscall_user_dispatch.c
+index 08ae9f5..9d06869 100644
+--- a/src/libtools/syscall_user_dispatch.c
++++ b/src/libtools/syscall_user_dispatch.c
+@@ -38,9 +38,9 @@
+ #define AUDIT_ARCH_I386 (EM_386 | __AUDIT_ARCH_LE)
+ #endif
+ 
+-int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, siginfo_t* info, void* ucntx, int* old_code, void* cur_db);
++int my_sigactionhandler_oldcode_64(x64emu_t* emu, int32_t sig, int simple, siginfo_t* info, void* ucntx, int* old_code, void* cur_db, sigset_t* mask);
+ #ifdef BOX32
+-int my_sigactionhandler_oldcode_32(x64emu_t* emu, int32_t sig, int simple, siginfo_t* info, void* ucntx, int* old_code, void* cur_db);
++int my_sigactionhandler_oldcode_32(x64emu_t* emu, int32_t sig, int simple, siginfo_t* info, void* ucntx, int* old_code, void* cur_db, sigset_t* mask);
+ #endif
+ 
+ static void sud_emit_sigsys(x64emu_t* emu, uintptr_t call_addr, long syscall_nr, int is32bits)
+@@ -53,16 +53,18 @@ static void sud_emit_sigsys(x64emu_t* emu, uintptr_t call_addr, long syscall_nr,
+     info.si_call_addr = (void*)call_addr;
+     info.si_syscall = (int)syscall_nr;
+     info.si_arch = is32bits ? AUDIT_ARCH_I386 : AUDIT_ARCH_X86_64;
++    sigset_t mask;
++    pthread_sigmask(SIG_SETMASK, NULL, &mask);
+ 
+ #ifdef BOX32
+     if(is32bits) {
+-        my_sigactionhandler_oldcode_32(emu, X64_SIGSYS, 0, &info, NULL, NULL, NULL);
++        my_sigactionhandler_oldcode_32(emu, X64_SIGSYS, 0, &info, NULL, NULL, NULL, &mask);
+         return;
+     }
+ #else
+     (void)is32bits;
+ #endif
+-    my_sigactionhandler_oldcode_64(emu, X64_SIGSYS, 0, &info, NULL, NULL, NULL);
++    my_sigactionhandler_oldcode_64(emu, X64_SIGSYS, 0, &info, NULL, NULL, NULL, &mask);
+ }
+ 
+ long my_syscall_user_dispatch_prctl(x64emu_t* emu, unsigned long op, unsigned long offset, unsigned long len, void* selector)
+diff --git a/src/os/emit_signals_linux.c b/src/os/emit_signals_linux.c
+index 3497dc1..5cbe586 100644
+--- a/src/os/emit_signals_linux.c
++++ b/src/os/emit_signals_linux.c
+@@ -243,6 +243,7 @@ void EmitWineInt(x64emu_t* emu, int num, void* addr)
+         }
+         // get FloatPoint status
+         sigcontext->uc_mcontext.fpregs = xstate;//(struct x64_libc_fpstate*)&sigcontext->xstate;
++        memset(xstate, 0, 512+64+16*16);
+         fpu_xsave_mask(emu, xstate, 0, 0b111);
+         memcpy(&sigcontext->xstate, xstate, sizeof(sigcontext->xstate));
+         ((struct x64_fpstate*)xstate)->res[12] = 0x46505853;   // magic number to signal an XSTATE type of fpregs
+diff --git a/src/os/hostext_linux.c b/src/os/hostext_linux.c
+index 7da24f0..ea54408 100644
+--- a/src/os/hostext_linux.c
++++ b/src/os/hostext_linux.c
+@@ -193,6 +193,10 @@ int DetectHostCpuFeatures(void)
+         if(hwcap&HWCAP_USCAT)
+             cpuext.uscat = 1;
+         #endif
++        #ifdef HWCAP_LRCPC
++        if(hwcap&HWCAP_LRCPC)
++            cpuext.lrcpc = 1;
++        #endif
+         #ifdef HWCAP_FLAGM
+         if(hwcap&HWCAP_FLAGM)
+             cpuext.flagm = 1;
+@@ -229,6 +233,7 @@ int DetectHostCpuFeatures(void)
+                 if (!strcasecmp(p, "frintts")) cpuext.frintts = 0;
+                 if (!strcasecmp(p, "afp")) cpuext.afp = 0;
+                 if (!strcasecmp(p, "rndr")) cpuext.rndr = 0;
++                if (!strcasecmp(p, "lrcpc")) cpuext.lrcpc = 0;
+                 p = strtok(NULL, ",");
+             }
+         }
+diff --git a/src/os/os_linux.c b/src/os/os_linux.c
+index effac55..6cc083f 100644
+--- a/src/os/os_linux.c
++++ b/src/os/os_linux.c
+@@ -39,9 +39,18 @@ int IsBridgeSignature(char s, char c)
+     return s == 'S' && c == 'C';
+ }
+ 
++// In those the program itself may wait for something, so signals have to get through, also when the interpreter comes here
++#define OPEN_FOR_SIGNALS(A)                                 \
++    x64emu_t* e = (x64emu_t*)emu;                           \
++    int critical_section = e->critical_section;             \
++    e->critical_section = 0;                                \
++    offer_deferred_signals(e);                              \
++    A;                                                      \
++    e->critical_section = critical_section
++
+ void EmuInt3(void* emu, void* addr)
+ {
+-    return x64Int3((x64emu_t*)emu, (uintptr_t*)addr);
++    OPEN_FOR_SIGNALS(x64Int3(e, (uintptr_t*)addr));
+ }
+ 
+ int IsNativeCall(uintptr_t addr, int is32bits, uintptr_t* calladdress, uint16_t* retn)
+@@ -56,17 +65,17 @@ void* EmuFork(void* emu, int forktype)
+ 
+ void EmuX64Syscall(void* emu)
+ {
+-    x64Syscall((x64emu_t*)emu);
++    OPEN_FOR_SIGNALS(x64Syscall(e));
+ }
+ 
+ void EmuX64Syscall_linux(void* emu)
+ {
+-    x64Syscall_linux((x64emu_t*)emu);
++    OPEN_FOR_SIGNALS(x64Syscall_linux(e));
+ }
+ 
+ void EmuX86Syscall(void* emu)
+ {
+-    x86Syscall((x64emu_t*)emu);
++    OPEN_FOR_SIGNALS(x86Syscall(e));
+ }
+ 
+ extern int box64_is32bits;
+diff --git a/src/os/sysinfo.c b/src/os/sysinfo.c
+index 3834e72..67b2749 100644
+--- a/src/os/sysinfo.c
++++ b/src/os/sysinfo.c
+@@ -113,7 +113,7 @@ static void readCpuinfo(sysinfo_t* info)
+ 
+ lscpu:
+     if (!info->read_cpuname || !info->read_ncpu || !info->read_frequency) {
+-        FILE* f = popen("lscpu", "r");
++        FILE* f = NULL; // there is no lscpu on Android, and asking the shell for it takes time in every process
+         if (!f) goto fallback;
+         while (fgets(line, sizeof(line), f)) {
+             if (!info->read_ncpu && strstr(line, "CPU(s):") != NULL) {
+diff --git a/src/tools/env.c b/src/tools/env.c
+index 0ca525d..9b4ebfa 100644
+--- a/src/tools/env.c
++++ b/src/tools/env.c
+@@ -803,12 +803,13 @@ void RecordEnvMappings(uintptr_t addr, size_t length, int fd)
+     if(!mapping_entries) mapping_entries = kh_init(mapping_entry);
+ 
+     char* filename = NULL;
+-    static char fullname[4096];
++    char fullname[4096];    // not static: several threads can get here at the same time
+     if (fd > 0) {
+-        static char buf[128];
++        char buf[64];
+         sprintf(buf, "/proc/self/fd/%d", fd);
+         ssize_t r = readlink(buf, fullname, sizeof(fullname) - 1);
+-        if (r != -1) fullname[r] = 0;
++        if (r == -1) return;
++        fullname[r] = 0;
+ 
+         filename = strrchr(fullname, '/');
+     }
+diff --git a/src/wrapped/generated/functions_list.txt b/src/wrapped/generated/functions_list.txt
+index 47f4c0d..f434e1b 100644
+--- a/src/wrapped/generated/functions_list.txt
++++ b/src/wrapped/generated/functions_list.txt
+@@ -5497,6 +5497,7 @@ wrappedlibc:
+   - register_printf_type
+   - setcontext
+   - setjmp
++  - sigsuspend
+   - stime
+   - uname
+ - CFp:
+@@ -5647,6 +5648,7 @@ wrappedlibc:
+   - getopt
+   - register_printf_specifier
+   - sigaction
++  - sigprocmask
+ - iFipV:
+   - __printf_chk
+   - dprintf
+@@ -6378,6 +6380,8 @@ wrappedlibpthread:
+ - vFppp:
+   - _pthread_cleanup_push
+   - _pthread_cleanup_push_defer
++- iFipp:
++  - pthread_sigmask
+ - iFpLp:
+   - pthread_attr_getaffinity_np
+   - pthread_attr_setaffinity_np
+diff --git a/src/wrapped/generated/wrappedlibctypes.h b/src/wrapped/generated/wrappedlibctypes.h
+index d01566c..a4b6986 100644
+--- a/src/wrapped/generated/wrappedlibctypes.h
++++ b/src/wrapped/generated/wrappedlibctypes.h
+@@ -150,6 +150,7 @@ typedef int32_t (*iFppipppp_t)(void*, void*, int32_t, void*, void*, void*, void*
+ 	GO(register_printf_type, iFp_t) \
+ 	GO(setcontext, iFp_t) \
+ 	GO(setjmp, iFp_t) \
++	GO(sigsuspend, iFp_t) \
+ 	GO(stime, iFp_t) \
+ 	GO(uname, iFp_t) \
+ 	GO(_ITM_RU1, CFp_t) \
+@@ -259,6 +260,7 @@ typedef int32_t (*iFppipppp_t)(void*, void*, int32_t, void*, void*, void*, void*
+ 	GO(getopt, iFipp_t) \
+ 	GO(register_printf_specifier, iFipp_t) \
+ 	GO(sigaction, iFipp_t) \
++	GO(sigprocmask, iFipp_t) \
+ 	GO(__printf_chk, iFipV_t) \
+ 	GO(dprintf, iFipV_t) \
+ 	GO(vdprintf, iFipA_t) \
+diff --git a/src/wrapped/generated/wrappedlibpthreadtypes.h b/src/wrapped/generated/wrappedlibpthreadtypes.h
+index a93439a..1583195 100644
+--- a/src/wrapped/generated/wrappedlibpthreadtypes.h
++++ b/src/wrapped/generated/wrappedlibpthreadtypes.h
+@@ -20,6 +20,7 @@ typedef int32_t (*iFpi_t)(void*, int32_t);
+ typedef int32_t (*iFpL_t)(void*, uintptr_t);
+ typedef int32_t (*iFpp_t)(void*, void*);
+ typedef void (*vFppp_t)(void*, void*, void*);
++typedef int32_t (*iFipp_t)(int32_t, void*, void*);
+ typedef int32_t (*iFpLp_t)(void*, uintptr_t, void*);
+ typedef int32_t (*iFppu_t)(void*, void*, uint32_t);
+ typedef int32_t (*iFppL_t)(void*, void*, uintptr_t);
+@@ -104,6 +105,7 @@ typedef int32_t (*iFpppp_t)(void*, void*, void*, void*);
+ 	GO(pthread_setaffinity_np@GLIBC_2.3.3, iFpp_t) \
+ 	GO(_pthread_cleanup_push, vFppp_t) \
+ 	GO(_pthread_cleanup_push_defer, vFppp_t) \
++	GO(pthread_sigmask, iFipp_t) \
+ 	GO(pthread_attr_getaffinity_np, iFpLp_t) \
+ 	GO(pthread_attr_setaffinity_np, iFpLp_t) \
+ 	GO(pthread_getaffinity_np, iFpLp_t) \
+diff --git a/src/wrapped/wrappedlibc.c b/src/wrapped/wrappedlibc.c
+index c995a0c..983f79c 100644
+--- a/src/wrapped/wrappedlibc.c
++++ b/src/wrapped/wrappedlibc.c
+@@ -160,6 +160,7 @@ static void my_wrap_error_print_progname(void)
+     }
+ 
+ #include "wrappercallback.h"
++#include "guest_exec.h"
+ 
+ static int regs_abi[] = {_DI, _SI, _DX, _CX, _R8, _R9};
+ void* getVargN(x64emu_t *emu, int n)
+@@ -3601,7 +3602,7 @@ EXPORT void* my_mmap64(x64emu_t* emu, void *addr, size_t length, int prot, int f
+ {
+     (void)emu;
+     if(BOX64ENV(dynarec_log)>=LOG_DEBUG) {printf_log(LOG_NONE, "mmap64(%p, 0x%zx, 0x%x, 0x%x, %d, %zd) ", addr, length, prot, flags, fd, offset);}
+-    void* ret = box_mmap(addr, length, prot, flags, fd, offset);
++    void* ret = box_mmap(addr, length, emu?host_prot(prot):prot, flags, fd, offset);
+     int e = errno;
+     if(emu && box64_is32bits && ret!=MAP_FAILED && ((ret>(void*)0xc0000000) || (ret+length>(void*)0xc0000000))) {
+         // do not allow allocating memory that high for 32bits process
+@@ -3632,12 +3633,15 @@ EXPORT void* my_mmap64(x64emu_t* emu, void *addr, size_t length, int prot, int f
+             int in_last_mmap_0 = (ret >= last_mmap_addr[0]) && ret + length < (last_mmap_addr[0] + last_mmap_len[0]);
+             int in_last_mmap_1 = (ret >= last_mmap_addr[1]) && ret + length < (last_mmap_addr[1] + last_mmap_len[1]);
+             int is_executable = (in_last_mmap_0 || in_last_mmap_1) && is_elf_or_pe(fd);
+-            if (is_executable && in_last_mmap_0)
++            // the start of the image gets read when the file is new, so it has to be there already
++            #define STARTS(A) (ret==(A) || (getProtection((uintptr_t)(A))&PROT_READ))
++            if (is_executable && in_last_mmap_0 && STARTS(last_mmap_addr[0]))
+                 RecordEnvMappings((uintptr_t)last_mmap_addr[0], last_mmap_len[0], fd);
+-            else if (is_executable && in_last_mmap_1)
++            else if (is_executable && in_last_mmap_1 && STARTS(last_mmap_addr[1]))
+                 RecordEnvMappings((uintptr_t)last_mmap_addr[1], last_mmap_len[1], fd);
+             else
+                 RecordEnvMappings((uintptr_t)ret, length, fd);
++            #undef STARTS
+         }
+         if((flags&MAP_SHARED) && (fd>0)) {
+             uint32_t flags = fcntl(fd, F_GETFL);
+@@ -3647,11 +3651,8 @@ EXPORT void* my_mmap64(x64emu_t* emu, void *addr, size_t length, int prot, int f
+             }
+         }
+         // hack to capture full size of the mmap done by wine
+-#if defined(ANDROID) || defined(WINLATOR_GLIBC)
++        // (with MAP_NORESERVE Wine gives an area back, so that one is not a new image)
+         if(emu && (fd==-1) && (flags&(MAP_PRIVATE|MAP_ANON))==(MAP_PRIVATE|MAP_ANON) && !(flags&MAP_NORESERVE)) {
+-#else
+-        if(emu && (fd==-1) && (flags&(MAP_PRIVATE|MAP_ANON))==(MAP_PRIVATE|MAP_ANON)) {
+-#endif
+             last_mmap_addr[last_mmap_idx] = ret;
+             last_mmap_len[last_mmap_idx] = length;
+         } else {
+diff --git a/src/wrapped/wrappedlibc_private.h b/src/wrapped/wrappedlibc_private.h
+index c147d76..836666a 100644
+--- a/src/wrapped/wrappedlibc_private.h
++++ b/src/wrapped/wrappedlibc_private.h
+@@ -1898,7 +1898,7 @@ GO(__sigpause, iFii)
+ //GOW(sigpause, 
+ #endif
+ GO(sigpending, iFp)
+-GOW(sigprocmask, iFipp)
++GOWM(sigprocmask, iFEipp)
+ //GOW(sigqueue, "iFii?")
+ GO(sigrelse, iFi)
+ GOW(sigreturn, iFp)
+@@ -1908,7 +1908,7 @@ GOM(sigsetjmp, iFEpi)
+ GOW(sigsetmask, iFi)
+ GO(sigstack, iFpp)
+ GO(__sigsuspend, iFp)
+-GOW(sigsuspend, iFp)
++GOWM(sigsuspend, iFEp)
+ GO(__sigtimedwait, iFppp)
+ GOW(sigtimedwait, iFppp)
+ //GO(sigvec, 
+diff --git a/src/wrapped/wrappedlibpthread_private.h b/src/wrapped/wrappedlibpthread_private.h
+index 699db58..69951fa 100644
+--- a/src/wrapped/wrappedlibpthread_private.h
++++ b/src/wrapped/wrappedlibpthread_private.h
+@@ -258,7 +258,7 @@ GO(pthread_setschedparam, iFLip)
+ GO(pthread_setschedprio, iFLi)
+ GO(__pthread_setspecific, iFLp)
+ GO(pthread_setspecific, iFup)
+-GO(pthread_sigmask, iFipp)
++GOM(pthread_sigmask, iFEipp)
+ GO(pthread_spin_destroy, iFp)
+ GO(pthread_spin_init, iFpi)
+ GO(pthread_spin_lock, iFp)
